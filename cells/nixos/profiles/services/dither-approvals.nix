@@ -9,8 +9,7 @@
 # - /etc/dither-approvals/keys: the devices whose signatures count (dither-approvals.keys). A pushed commit can't add a
 #   device to a running host: the file comes from the system that runs. Add a line from `dither-ask keys` only after
 #   comparing its fingerprint with the one the device itself shows.
-# - nixos-deploy (alerts and questions after a failed deploy or a blocking local build) and nrb-request (update-manager
-#   ask-rebuild) ask through it.
+# - nixos-deploy (alerts and questions after a failed deploy or a blocking local build) asks through it.
 # - dither-approvals.review.enable (functor): the review watcher and merge bot for nixos-conf. Agents push
 #   `review/<name>`; once nixos-ci built it, the user gets a merge request, and Approve makes a merge commit carrying
 #   the signed approval, signed by the bot's key (~/.local/share/dither-review/bot_ed25519, in git-allowed-signers).

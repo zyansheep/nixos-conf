@@ -16,8 +16,6 @@
 #
 # `rebuild --build-only` builds without switching (`nixos-rebuild build`, so
 # ./result), with the same cache and local-compile checks; it needs no root.
-# update-manager's ask-rebuild (`nrb-request`, services/update-manager.nix)
-# uses it to show the user what an agent's requested switch would change.
 #
 # A switch is refused when the tree doesn't contain the commit this machine
 # runs (`nixos-version --configuration-revision`): a stale ~/nixos-conf would

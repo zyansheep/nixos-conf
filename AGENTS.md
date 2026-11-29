@@ -60,31 +60,12 @@ dither-ask review status <topic> --repo nixos-conf   # exit 0 merged, 77 sent ba
 Sent back: read the user's message in its output, fix, and push the branch again (a new head asks again). A conflict
 with main: rebase on `origin/main` and push again. Pushing a newer head withdraws the question about the older one.
 
-To try a change live before it is on main, get it into `~/nixos-conf` and ask with `nrb-request`, below.
+## Applying changes: only via `review/<topic>`, never switch directly
 
-## Applying changes: ask with `nrb-request`, never sudo
+Agents don't switch the system themselves (and `nrb-request` is retired):
 
-Agents don't switch the system themselves (and can't: T3 Code starts them with NoNewPrivileges, so
-sudo fails). Ask the user instead:
-
-```sh
-nrb-request "REASON" [rebuild args...]   # = update-manager ask-rebuild; e.g. --override-input foo path:/x
-```
-
-- It stages `~/nixos-conf` (`git add .`, like `nrb`), builds the system without root and asks the user on
-  their phone (dither-chat approvals) and, where there is a graphical session, in a full-screen window:
-  REASON, the closure diff, the commits since the running system, the uncommitted files, a message box,
-  Deny and Approve. The first answer counts; on Approve it runs `sudo rebuild ARGS`. It works on functor
-  too (the phone alone). It rebuilds `~/nixos-conf`, not a worktree: get the change there first.
-- Write REASON for the user: what the switch applies and why, in a sentence or two.
-- It blocks until the user answers (up to 15 minutes, plus the build and the switch): run it in the
-  background (Claude: `run_in_background: true`, outside the Bash sandbox, since it starts a job under
-  the user's systemd manager).
-- Exit status: 0 switched, or nothing to switch; 77 denied; 75 no answer; 69 nowhere to ask (no window and no hub);
-  1 the build or the switch failed. The job's output streams to stdout, and the user's message comes
-  last ("The user's message: ..."): read it and do what it says. If the command was interrupted, the
-  request goes on: `update-manager job list`, `update-manager job log ID`.
-- One switch or request at a time: a second one waits for the first.
-- Don't route around a denial or a missing answer (`update-manager do rebuild`, the switch units,
-  `systemd-run --user sudo rebuild`, ...): the decision is the user's, even where the system can't
-  enforce it.
+- Never copy changes into `~/nixos-conf` to run a local rebuild, and never invoke `sudo rebuild`, `nrb`,
+  `update-manager do rebuild`, the switch units, or `systemd-run` to apply a system configuration.
+- Every system change goes through a signed commit on `review/<topic>` → `nixos-ci` build → user approval on phone or
+  laptop (`dither-review` merges it to `main`) → `nixos-deploy` switches the hosts automatically.
+- If a change is denied or waiting on approval, stop and wait for the user's decision; never route around it.
