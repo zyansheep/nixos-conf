@@ -46,6 +46,7 @@
     services.z3-autoupdate # pins each new Z3 Code release on main; restarts Z3 Code once no thread runs
     services.input-bump # moves followed flake inputs (japanese-weave) to their newest commit; `input-bump status`
     services.dither-approvals # dither-ask, the approval keys; the review watcher and merge bot for nixos-conf
+    services.load-watch # host pressure watchdog (memory/swap, I/O, CPU, thermals -> dither-chat alerts)
     services.cliproxyapi # CLIProxyAPI on 127.0.0.1:8317: pooled Claude subscriptions for Claude Code
     services.sguru-backup # nightly restic backups of sguru's Vaultwarden and headscale, pulled over ssh
   ];
