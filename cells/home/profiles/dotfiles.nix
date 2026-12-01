@@ -36,5 +36,6 @@ in {
     // mkConfigSymlinks "waybar" (dotfilesPath + "/waybar")
     // mkConfigSymlinks "swaync" (dotfilesPath + "/swaync")
     // mkConfigSymlinks "helix" (dotfilesPath + "/helix")
-    // mkConfigSymlinks "eww" (dotfilesPath + "/eww");
+    // mkConfigSymlinks "eww" (dotfilesPath + "/eww")
+    // mkConfigSymlinks "satty" (dotfilesPath + "/satty");
 }
