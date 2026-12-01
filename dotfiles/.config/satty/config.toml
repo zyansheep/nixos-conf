@@ -1,0 +1,18 @@
+# Satty edits the clipboard image (Mod+Shift+C in niri/config.kdl):
+# Enter copies the result back and closes, Escape discards, Ctrl+S saves.
+[general]
+early-exit = true
+copy-command = "wl-copy"
+actions-on-enter = ["save-to-clipboard"]
+actions-on-escape = ["exit"]
+output-filename = "~/Pictures/Screenshots/Edited %Y-%m-%d %H-%M-%S.png"
+initial-tool = "arrow"
+corner-roundness = 8
+annotation-size-factor = 1.5
+brush-smooth-history-size = 5
+resize = { mode = "smart" }
+
+[font]
+family = "Noto Sans"
+style = "Regular"
+fallback = ["Noto Sans CJK JP", "DejaVu Sans"]

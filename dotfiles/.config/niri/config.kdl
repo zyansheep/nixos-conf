@@ -51,6 +51,12 @@ window-rule {
     match app-id="obsidian"
     open-on-workspace "notes"
 }
+
+// Satty (Mod+Shift+C) is a quick popup editor, not a column.
+window-rule {
+    match app-id="com.gabm.satty"
+    open-floating true
+}
 // ...and only maximize it when it's part of the startup batch.
 window-rule {
     match app-id="obsidian" at-startup=true
@@ -452,7 +458,9 @@ binds {
     // Opens the resident Vicinae server's own clipboard history (~0.1 s, no
     // per-open decode of every cliphist entry).
     Mod+C hotkey-overlay-title="📋 Clipboard History: Vicinae" { spawn "vicinae" "cmd" "launch" "clipboard:history"; }
-    Mod+Shift+C hotkey-overlay-title="🖼️ Show Last Clipboard Image" { spawn "sh" "-c" "id=$(cliphist list | head -n1 | cut -f1); cliphist decode \"$id\" > /tmp/clipimg; if file -b /tmp/clipimg | grep -qi \"image\"; then nomacs /tmp/clipimg; else exec notify-send \"No Image in Clipboard to Display\"; fi"; }
+    // Opens the clipboard image in Satty to annotate (arrows, boxes, text,
+    // blur, crop); Enter copies the edit back. See dotfiles/.config/satty.
+    Mod+Shift+C hotkey-overlay-title="✏️ Edit Clipboard Image: Satty" { spawn "sh" "-c" "t=$(wl-paste --list-types | grep -m1 '^image/') || exec notify-send 'No Image in Clipboard to Edit'; wl-paste --type \"$t\" | satty --filename -"; }
     // emoji-picker lists emoji, kaomoji like (╯°□°）╯︵ ┻━┻ and ¯\_(ツ)_/¯, and
     // math symbols in a Vicinae dmenu, then inserts via the clipboard —
     // Vicinae's own emoji grid can't paste without its input server and has
