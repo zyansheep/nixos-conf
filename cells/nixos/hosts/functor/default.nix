@@ -47,6 +47,7 @@
     services.input-bump # moves followed flake inputs (japanese-weave) to their newest commit; `input-bump status`
     services.dither-approvals # dither-ask, the approval keys; the review watcher and merge bot for nixos-conf
     services.load-watch # host pressure watchdog (memory/swap, I/O, CPU, thermals -> dither-chat alerts)
+    services.demo-reaper # reap expired transient demo hubs (>24h) and idle dither-lab extractors (>2h)
     services.cliproxyapi # CLIProxyAPI on 127.0.0.1:8317: pooled Claude subscriptions for Claude Code
     services.sguru-backup # nightly restic backups of sguru's Vaultwarden and headscale, pulled over ssh
   ];
@@ -77,11 +78,27 @@
     };
   };
 
-  # Bootloader
+  # Bootloader & memory tuning
   boot = {
     zfs = {extraPools = ["zpool"];};
     loader.systemd-boot.enable = true;
+    # Cap ZFS ARC at 8 GiB (uncapped ARC grew past 13 GiB and fought burst workloads / Chromium sandboxes).
+    kernelParams = ["zfs.zfs_arc_max=8589934592"];
+    kernel.sysctl = {
+      # zram0 (zstd in RAM, no disk swap): read single pages on swap-in instead of 8-page spinning-disk
+      # clusters, disable watermark boosting (prevents premature reclaim spikes), and let the kernel
+      # compress cold anonymous pages into zram before evicting hot file cache.
+      "vm.page-cluster" = 0;
+      "vm.watermark_boost_factor" = 0;
+      "vm.watermark_scale_factor" = 125;
+      "vm.swappiness" = 100;
+    };
   };
+
+  # Also apply zfs_arc_max live on nixos-rebuild switch so it takes effect without waiting for a reboot.
+  systemd.tmpfiles.rules = [
+    "w /sys/module/zfs/parameters/zfs_arc_max - - - - 8589934592"
+  ];
 
   # Hostname
   networking.hostId = "95196fe2";
