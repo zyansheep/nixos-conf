@@ -50,6 +50,7 @@
     services.demo-reaper # reap expired transient demo hubs (>24h) and idle dither-lab extractors (>2h)
     services.cliproxyapi # CLIProxyAPI on 127.0.0.1:8317: pooled Claude subscriptions for Claude Code
     services.sguru-backup # nightly restic backups of sguru's Vaultwarden and headscale, pulled over ssh
+    services.public-demos # static demo HTTP server on 127.0.0.1:8495 + Cloudflare Tunnel
   ];
 
   # A deploy fails (and is switched back) if one of these was running before it and isn't after.
