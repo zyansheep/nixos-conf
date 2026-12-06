@@ -1,37 +1,35 @@
-# hetzner-backup: nightly, encrypted, off-site backups of ZFS snapshots (zpool/safe/home) to a Hetzner Storage Box
-# over SFTP (port 23) using restic.
+# zfs-backup: nightly, encrypted, off-site backups of ZFS snapshots (zpool/safe/home) using restic.
 #
-# - Why restic on a ZFS snapshot: Hetzner Storage Box speaks SFTP/Borg/Restic (not native `zfs recv`), while sanoid
-#   already takes atomic ZFS snapshots of zpool/safe/home. Reading the latest `/home/.zfs/snapshot/autosnap_*` gives a
-#   crash-consistent point-in-time view (no torn SQLite databases) plus client-side encryption, deduplication,
-#   single-file restore, and cache/build exclusions.
+# - Backend-agnostic: point ~/.config/zfs-backup/config.env at any restic repository (SFTP, S3, B2, R2, rclone,
+#   or another SSH/Storage Box target) and switch providers anytime without changing NixOS config or CLI commands.
+# - Atomic ZFS snapshots: reads the latest `/home/.zfs/snapshot/autosnap_*/<user>` taken by sanoid so live SQLite
+#   databases are captured at a single consistent point in time.
 # - Stable parent matching without root or bind mounts: restic runs from inside the snapshot directory (`cd "$snap" &&
 #   restic backup --group-by host,tags --ignore-inode .`). Relative `.` stores clean `/`-rooted paths inside the
 #   snapshot; `--ignore-inode` handles ZFS's per-snapshot `st_dev` change without re-reading unchanged files;
 #   `--group-by host,tags` keeps parent lookup and `forget --prune` grouped across changing snapshot directory names.
-# - Config & secrets live in ~/.config/hetzner-backup (mode 0700, never in the Nix store):
-#     config.env         HETZNER_USER, HETZNER_HOST, HETZNER_PORT (23), HETZNER_PATH (restic)
-#     id_ed25519(.pub)   dedicated backup SSH key
-#     known_hosts        pinned Storage Box SSH host key
+# - Config & secrets live in ~/.config/zfs-backup (mode 0700, never in the Nix store):
+#     config.env         RESTIC_REPOSITORY plus any backend vars (SFTP_*, AWS_*, B2_*, etc.)
 #     restic-password    repository encryption password (mode 0600 — keep an offline copy!)
+#     id_ed25519(.pub)   dedicated SSH key (used automatically for sftp: repositories)
+#     known_hosts        pinned SSH host key (for sftp: repositories)
 #     excludes           optional extra exclude lines (leading `/` anchors to the user's home root)
-# - Unconfigured hosts stay quiet: until `hetzner-backup init <uXXXXXX>` is run, the timers exit 0 without alerting.
+# - Unconfigured hosts stay quiet: until `zfs-backup init` or `zfs-backup init-sftp` is run, timers exit 0 silently.
 #
-#   hetzner-backup init <uXXXXXX> [PATH]   generate SSH key + password, write config.env, init repo if SSH works
-#   hetzner-backup install-key             push id_ed25519.pub to the Storage Box (port 23) and init the repo
-#   hetzner-backup status                  config, latest ZFS snapshot, restic snapshots, timers
-#   hetzner-backup run                     back up latest ZFS snapshot, prune, check metadata (weekly 1% data check)
-#   hetzner-backup dry-run                 preview what `run` would back up (or print snapshot + excludes if uninit)
-#   hetzner-backup check                   alert if the newest backup is over 48 hours old
-#   hetzner-backup restic ARGS...          run restic with this repository, password and SFTP args
-#   hetzner-backup log [-f]                the units' journal
+#   zfs-backup init-sftp <user>@<host>[:port] [path]   configure an SFTP repo, SSH key, host key, and password
+#   zfs-backup init <restic-repo-url>                  configure any non-SFTP restic backend (s3:, b2:, rclone:, ...)
+#   zfs-backup install-key                             push id_ed25519.pub to the configured SFTP host & init repo
+#   zfs-backup status                                  config, latest ZFS snapshot, restic snapshots, timers
+#   zfs-backup run                                     back up latest ZFS snapshot, prune, check (weekly 1% data check)
+#   zfs-backup dry-run                                 preview what `run` would back up (or print excludes if uninit)
+#   zfs-backup check                                   alert if the newest backup is over 48 hours old
+#   zfs-backup restic ARGS...                          run restic with this repository, password and transport args
+#   zfs-backup log [-f]                                the units' journal
 #
-# Restore (onto this host or any Linux machine with restic + ssh):
-#   hetzner-backup restic snapshots
-#   hetzner-backup restic restore latest --target /tmp/restore --include /Documents/foo
-#   Without this host: copy `restic-password` and set
-#     RESTIC_REPOSITORY="sftp://<user>@<user>.your-storagebox.de:23/restic"
-#     restic restore latest --target /tmp/restore
+# Restore (onto this host or any Linux machine with restic):
+#   zfs-backup restic snapshots
+#   zfs-backup restic restore latest --target /tmp/restore --include /Documents/foo
+#   Without this host: copy `restic-password`, export `RESTIC_REPOSITORY` from `config.env`, and run `restic restore`.
 _: {
   config,
   lib,
@@ -45,7 +43,7 @@ _: {
   # Default exclusions. Lines starting with `/` are anchored to the ZFS snapshot's user home root at runtime;
   # other lines are passed straight to restic as glob patterns. `--exclude-caches` also skips any directory with a
   # valid `CACHEDIR.TAG` file (including Cargo `target/` directories).
-  defaultExcludes = pkgs.writeText "hetzner-backup-excludes" ''
+  defaultExcludes = pkgs.writeText "zfs-backup-excludes" ''
     # Caches and trash
     /.cache
     /.local/share/Trash
@@ -104,7 +102,7 @@ _: {
   '';
 
   cli = pkgs.writeShellApplication {
-    name = "hetzner-backup";
+    name = "zfs-backup";
     runtimeInputs =
       (with pkgs; [
         coreutils
@@ -118,28 +116,28 @@ _: {
       ])
       ++ lib.optional (dither != null) dither.package;
     text = ''
-      cfg_dir=''${HETZNER_BACKUP_CONFIG_DIR:-$HOME/.config/hetzner-backup}
-      runtime=''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hetzner-backup
+      cfg_dir=''${ZFS_BACKUP_CONFIG_DIR:-$HOME/.config/zfs-backup}
+      runtime=''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zfs-backup
       cfg_file=$cfg_dir/config.env
       key_file=$cfg_dir/id_ed25519
       known_hosts=$cfg_dir/known_hosts
       pw_file=$cfg_dir/restic-password
       user_excludes=$cfg_dir/excludes
       default_excludes=${defaultExcludes}
-      snap_root=''${HETZNER_BACKUP_SNAP_ROOT:-/home/.zfs/snapshot}
+      snap_root=''${ZFS_BACKUP_SNAP_ROOT:-/home/.zfs/snapshot}
       user_name=''${USER:-${user}}
       host_name=${hostName}
       max_age_hours=48
 
       export RESTIC_PASSWORD_FILE=$pw_file
       if [ -d "/media/scratch/$user_name/cache" ]; then
-        export RESTIC_CACHE_DIR="/media/scratch/$user_name/cache/restic-hetzner"
+        export RESTIC_CACHE_DIR="/media/scratch/$user_name/cache/restic-zfs-backup"
       else
-        export RESTIC_CACHE_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/restic-hetzner"
+        export RESTIC_CACHE_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/restic-zfs-backup"
       fi
       export RESTIC_PROGRESS_FPS=0.016
 
-      say() { echo "hetzner-backup: $*" >&2; }
+      say() { echo "zfs-backup: $*" >&2; }
 
       notify() {
         local urgency=$1 title=$2 body=$3
@@ -153,8 +151,8 @@ _: {
           fi
         fi
         rm -f "$body_file"
-        logger -t hetzner-backup "$title: $body" || true
-        notify-send --urgency critical --app-name "hetzner backup" "$title" "$body" 2>/dev/null || true
+        logger -t zfs-backup "$title: $body" || true
+        notify-send --urgency critical --app-name "zfs backup" "$title" "$body" 2>/dev/null || true
       }
 
       is_configured() {
@@ -163,25 +161,29 @@ _: {
 
       load_config() {
         if ! is_configured; then
-          say "not configured yet ($cfg_file missing); run: hetzner-backup init <uXXXXXX>"
+          say "not configured yet ($cfg_file missing); run: zfs-backup init-sftp <user>@<host>[:port] [path]  or  zfs-backup init <repo-url>"
           return 1
         fi
+        set -a
         # shellcheck disable=SC1090
         source "$cfg_file"
-        : "''${HETZNER_USER:?HETZNER_USER missing in $cfg_file}"
-        : "''${HETZNER_HOST:=''${HETZNER_USER}.your-storagebox.de}"
-        : "''${HETZNER_PORT:=23}"
-        : "''${HETZNER_PATH:=restic}"
-        export RESTIC_REPOSITORY="sftp://''${HETZNER_USER}@''${HETZNER_HOST}:''${HETZNER_PORT}/''${HETZNER_PATH}"
+        set +a
+        : "''${RESTIC_REPOSITORY:?RESTIC_REPOSITORY missing in $cfg_file}"
       }
 
       run_restic() {
         load_config || return 1
         [ -s "$pw_file" ] || { say "$pw_file is missing; restore it from your offline copy"; return 1; }
-        [ -s "$key_file" ] || { say "$key_file is missing; run hetzner-backup init"; return 1; }
-        local sftp_args
-        sftp_args="-i $key_file -o UserKnownHostsFile=$known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=6"
-        restic -o "sftp.args=$sftp_args" "$@"
+        if [[ "$RESTIC_REPOSITORY" == sftp:* ]]; then
+          local sftp_args=''${RESTIC_SFTP_ARGS:-}
+          if [ -z "$sftp_args" ]; then
+            [ -s "$key_file" ] || { say "$key_file is missing; run zfs-backup init-sftp"; return 1; }
+            sftp_args="-i $key_file -o UserKnownHostsFile=$known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=6"
+          fi
+          restic -o "sftp.args=$sftp_args" "$@"
+        else
+          restic "$@"
+        fi
       }
 
       latest_snapshot_dir() {
@@ -218,6 +220,17 @@ _: {
         done
       }
 
+      ensure_password() {
+        umask 077
+        mkdir -p "$cfg_dir"
+        chmod 700 "$cfg_dir"
+        if [ ! -s "$pw_file" ]; then
+          head -c 32 /dev/urandom | base64 -w0 >"$pw_file.tmp"
+          mv "$pw_file.tmp" "$pw_file"
+          say "generated restic password in $pw_file — save an offline copy!"
+        fi
+      }
+
       init_repo_if_needed() {
         if run_restic snapshots --latest 1 >/dev/null 2>&1; then
           say "restic repository already initialized at $RESTIC_REPOSITORY"
@@ -228,67 +241,102 @@ _: {
       }
 
       cmd_init() {
-        local sb_user=''${1:-}
-        local sb_path=''${2:-restic}
-        if [ -z "$sb_user" ]; then
-          echo "usage: hetzner-backup init <uXXXXXX> [repo-path]" >&2
+        local repo=''${1:-}
+        if [ -z "$repo" ]; then
+          echo "usage: zfs-backup init <restic-repo-url>" >&2
+          echo "       zfs-backup init-sftp <user>@<host>[:port] [path]" >&2
           exit 2
         fi
-        local sb_host="''${sb_user}.your-storagebox.de"
-        umask 077
-        mkdir -p "$cfg_dir"
-        chmod 700 "$cfg_dir"
-
-        if [ ! -f "$key_file" ]; then
-          ssh-keygen -t ed25519 -N "" -C "hetzner-backup@$host_name" -f "$key_file" >/dev/null
-          say "generated dedicated SSH key: $key_file"
+        ensure_password
+        cat >"$cfg_file.tmp" <<EOF
+      RESTIC_REPOSITORY=$repo
+      # Add any backend credentials below (e.g. AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / B2_ACCOUNT_ID / B2_ACCOUNT_KEY).
+      EOF
+        mv "$cfg_file.tmp" "$cfg_file"
+        say "wrote $cfg_file"
+        if init_repo_if_needed; then
+          say "ready"
+        else
+          say "add backend credentials to $cfg_file, then run 'zfs-backup restic init' or 'zfs-backup run'"
         fi
-        if [ ! -s "$pw_file" ]; then
-          head -c 32 /dev/urandom | base64 -w0 >"$pw_file.tmp"
-          mv "$pw_file.tmp" "$pw_file"
-          say "generated restic password in $pw_file — save an offline copy!"
+      }
+
+      cmd_init_sftp() {
+        local spec=''${1:-}
+        local repo_path=''${2:-restic}
+        if [ -z "$spec" ] || [[ "$spec" != *@* ]]; then
+          echo "usage: zfs-backup init-sftp <user>@<host>[:port] [path]" >&2
+          echo "  e.g. zfs-backup init-sftp u123456@u123456.your-storagebox.de:23 restic" >&2
+          exit 2
+        fi
+        local sftp_user=''${spec%%@*}
+        local hostport=''${spec#*@}
+        local sftp_host=$hostport
+        local sftp_port=22
+        if [[ "$hostport" == *:* ]]; then
+          sftp_host=''${hostport%:*}
+          sftp_port=''${hostport##*:}
+        fi
+        repo_path=''${repo_path#/}
+
+        ensure_password
+        if [ ! -f "$key_file" ]; then
+          ssh-keygen -t ed25519 -N "" -C "zfs-backup@$host_name" -f "$key_file" >/dev/null
+          say "generated dedicated SSH key: $key_file"
         fi
 
         cat >"$cfg_file.tmp" <<EOF
-      HETZNER_USER=$sb_user
-      HETZNER_HOST=$sb_host
-      HETZNER_PORT=23
-      HETZNER_PATH=$sb_path
+      SFTP_USER=$sftp_user
+      SFTP_HOST=$sftp_host
+      SFTP_PORT=$sftp_port
+      SFTP_PATH=$repo_path
+      RESTIC_REPOSITORY=sftp://''${sftp_user}@''${sftp_host}:''${sftp_port}/''${repo_path}
       EOF
         mv "$cfg_file.tmp" "$cfg_file"
 
-        say "scanning SSH host key for $sb_host:23"
-        if ssh-keyscan -p 23 -t ed25519,rsa "$sb_host" >"$known_hosts.tmp" 2>/dev/null && [ -s "$known_hosts.tmp" ]; then
+        say "scanning SSH host key for $sftp_host:$sftp_port"
+        if ssh-keyscan -p "$sftp_port" -t ed25519,rsa "$sftp_host" >"$known_hosts.tmp" 2>/dev/null && [ -s "$known_hosts.tmp" ]; then
           mv "$known_hosts.tmp" "$known_hosts"
         else
           rm -f "$known_hosts.tmp"
-          say "warning: could not reach $sb_host:23 yet; re-run hetzner-backup init $sb_user once the Storage Box is active"
+          say "warning: could not reach $sftp_host:$sftp_port yet; re-run init-sftp once the target is reachable"
         fi
 
         echo ""
         echo "Public key ($key_file.pub):"
         cat "$key_file.pub"
         echo ""
-        echo "Next step: add this SSH key in Hetzner Console (Storage Box -> SSH support + External reachability), OR run:"
-        echo "  hetzner-backup install-key"
+        echo "Next step: add this SSH key on your remote host, OR run:"
+        echo "  zfs-backup install-key"
         echo ""
 
-        if [ -s "$known_hosts" ] && ssh -i "$key_file" -p 23 -o UserKnownHostsFile="$known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 "$sb_user@$sb_host" "ls" >/dev/null 2>&1; then
+        if [ -s "$known_hosts" ] && ssh -i "$key_file" -p "$sftp_port" -o UserKnownHostsFile="$known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 "$sftp_user@$sftp_host" "ls" >/dev/null 2>&1; then
           init_repo_if_needed
         else
-          say "SSH key not accepted yet; once added, run 'hetzner-backup install-key' or 'hetzner-backup run'"
+          say "SSH key not accepted yet; once installed, run 'zfs-backup install-key' or 'zfs-backup run'"
         fi
       }
 
       cmd_install_key() {
         load_config || exit 1
-        [ -s "$key_file.pub" ] || { say "$key_file.pub missing; run hetzner-backup init first"; exit 1; }
+        : "''${SFTP_USER:?SFTP_USER missing in $cfg_file (configured for non-SFTP backend?)}"
+        : "''${SFTP_HOST:?SFTP_HOST missing in $cfg_file}"
+        local sftp_port=''${SFTP_PORT:-22}
+        [ -s "$key_file.pub" ] || { say "$key_file.pub missing; run zfs-backup init-sftp first"; exit 1; }
         if [ ! -s "$known_hosts" ]; then
-          ssh-keyscan -p "$HETZNER_PORT" -t ed25519,rsa "$HETZNER_HOST" >"$known_hosts"
+          ssh-keyscan -p "$sftp_port" -t ed25519,rsa "$SFTP_HOST" >"$known_hosts"
         fi
-        say "uploading $key_file.pub to $HETZNER_USER@$HETZNER_HOST:$HETZNER_PORT (enter your Storage Box password when prompted)"
-        ssh -p "$HETZNER_PORT" -o UserKnownHostsFile="$known_hosts" -o StrictHostKeyChecking=yes \
-          "$HETZNER_USER@$HETZNER_HOST" install-ssh-key <"$key_file.pub"
+        say "uploading $key_file.pub to $SFTP_USER@$SFTP_HOST:$sftp_port"
+        if [ -n "''${SFTP_KEY_INSTALL_CMD:-}" ]; then
+          ssh -p "$sftp_port" -o UserKnownHostsFile="$known_hosts" -o StrictHostKeyChecking=yes \
+            "$SFTP_USER@$SFTP_HOST" "$SFTP_KEY_INSTALL_CMD" <"$key_file.pub"
+        elif [[ "$SFTP_HOST" == *.your-storagebox.de ]]; then
+          ssh -p "$sftp_port" -o UserKnownHostsFile="$known_hosts" -o StrictHostKeyChecking=yes \
+            "$SFTP_USER@$SFTP_HOST" install-ssh-key <"$key_file.pub"
+        else
+          ssh-copy-id -i "$key_file.pub" -p "$sftp_port" -o UserKnownHostsFile="$known_hosts" -o StrictHostKeyChecking=yes \
+            "$SFTP_USER@$SFTP_HOST"
+        fi
         init_repo_if_needed
       }
 
@@ -388,41 +436,45 @@ _: {
         fi
         local age
         if ! age=$(newest_age_hours); then
-          notify high "$host_name: Hetzner backup repo unreadable" \
-            "restic snapshots failed on $host_name. Run: hetzner-backup status"
+          notify high "$host_name: ZFS backup repo unreadable" \
+            "restic snapshots failed on $host_name. Run: zfs-backup status"
           exit 1
         fi
         if [ "$age" = none ] || [ "$age" -ge "$max_age_hours" ]; then
-          notify high "$host_name: Hetzner backup is stale" \
-            "Newest ZFS home backup on $host_name is ''${age} hours old (limit $max_age_hours). Check: hetzner-backup status / hetzner-backup log"
+          notify high "$host_name: ZFS backup is stale" \
+            "Newest ZFS home backup on $host_name is ''${age} hours old (limit $max_age_hours). Check: zfs-backup status / zfs-backup log"
           exit 1
         fi
         say "newest backup is $age hours old"
       }
 
       cmd_alert_failed() {
-        notify high "$host_name: Hetzner backup failed" \
-          "$(journalctl --user --no-pager -o cat -n 25 -u hetzner-backup.service 2>/dev/null || echo 'no journal')"
+        notify high "$host_name: ZFS backup failed" \
+          "$(journalctl --user --no-pager -o cat -n 25 -u zfs-backup.service 2>/dev/null || echo 'no journal')"
       }
 
       cmd_status() {
         echo "host: $host_name"
         echo "latest ZFS snapshot: $(latest_snapshot_dir 2>/dev/null || echo 'none')"
         if ! is_configured; then
-          echo "configured: no ($cfg_file missing — run: hetzner-backup init <uXXXXXX>)"
+          echo "configured: no ($cfg_file missing — run: zfs-backup init-sftp <user>@<host>[:port] [path])"
         else
           load_config
           echo "repository: $RESTIC_REPOSITORY"
           run_restic snapshots --host "$host_name" --tag zfs-home --compact || true
           echo "newest: $(newest_age_hours 2>/dev/null || echo '?') hours old"
         fi
-        systemctl --user list-timers --no-pager --all hetzner-backup.timer hetzner-backup-check.timer 2>/dev/null || true
+        systemctl --user list-timers --no-pager --all zfs-backup.timer zfs-backup-check.timer 2>/dev/null || true
       }
 
       case ''${1:-status} in
         init)
           shift
           cmd_init "$@"
+          ;;
+        init-sftp)
+          shift
+          cmd_init_sftp "$@"
           ;;
         install-key) cmd_install_key ;;
         run) cmd_run ;;
@@ -436,10 +488,10 @@ _: {
           ;;
         log)
           shift
-          journalctl --user --no-pager -n 200 -u hetzner-backup.service -u hetzner-backup-check.service -u hetzner-backup-failed.service "$@"
+          journalctl --user --no-pager -n 200 -u zfs-backup.service -u zfs-backup-check.service -u zfs-backup-failed.service "$@"
           ;;
         *)
-          echo "usage: hetzner-backup [init <uXXXXXX> [PATH]|install-key|status|run|dry-run|check|restic ARGS...|log [-f]]" >&2
+          echo "usage: zfs-backup [init <repo-url>|init-sftp <user>@<host>[:port] [path]|install-key|status|run|dry-run|check|restic ARGS...|log [-f]]" >&2
           exit 2
           ;;
       esac
@@ -472,19 +524,19 @@ in {
   environment.systemPackages = [cli];
 
   systemd.user.services = {
-    hetzner-backup =
-      lib.recursiveUpdate (oneshot "Back up latest ZFS home snapshot to Hetzner Storage Box via restic" "run")
+    zfs-backup =
+      lib.recursiveUpdate (oneshot "Back up latest ZFS home snapshot to off-site restic repo" "run")
       {
-        onFailure = ["hetzner-backup-failed.service"];
+        onFailure = ["zfs-backup-failed.service"];
         serviceConfig.TimeoutStartSec = "12h";
       };
-    hetzner-backup-failed = oneshot "Alert that the Hetzner ZFS backup failed" "alert-failed";
-    hetzner-backup-check = oneshot "Alert when the newest Hetzner ZFS backup is over 2 days old" "check";
+    zfs-backup-failed = oneshot "Alert that the off-site ZFS backup failed" "alert-failed";
+    zfs-backup-check = oneshot "Alert when the newest off-site ZFS backup is over 2 days old" "check";
   };
 
   systemd.user.timers = {
     # 04:15 local: after sanoid's midnight snapshot and sguru-backup (03:30).
-    hetzner-backup = timer "*-*-* 04:15:00";
-    hetzner-backup-check = timer "*-*-* 12:30:00";
+    zfs-backup = timer "*-*-* 04:15:00";
+    zfs-backup-check = timer "*-*-* 12:30:00";
   };
 }

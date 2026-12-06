@@ -50,7 +50,7 @@
     services.demo-reaper # reap expired transient demo hubs (>24h) and idle dither-lab extractors (>2h)
     services.cliproxyapi # CLIProxyAPI on 127.0.0.1:8317: pooled Claude subscriptions for Claude Code
     services.sguru-backup # nightly restic backups of sguru's Vaultwarden and headscale, pulled over ssh
-    services.hetzner-backup # nightly encrypted restic backups of ZFS home snapshots to Hetzner Storage Box
+    services.zfs-backup # nightly encrypted restic backups of ZFS home snapshots to off-site storage
     services.public-demos # static demo HTTP server on 127.0.0.1:8495 + Cloudflare Tunnel
   ];
 
