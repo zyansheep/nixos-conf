@@ -50,7 +50,7 @@
     services."hampshire-vpn"
     services.protonvpn
     services.zfs-snapshots
-    services.hetzner-backup # nightly encrypted restic backups of ZFS home snapshots to Hetzner Storage Box
+    services.zfs-backup # nightly encrypted restic backups of ZFS home snapshots to off-site storage
     services.functor-cache # functor as binary cache + remote builder
     # services.ssh
   ];

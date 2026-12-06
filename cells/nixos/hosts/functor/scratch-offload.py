@@ -424,7 +424,7 @@ def cmd_report(home: Path, scratch_root: Path, project_roots: tuple[str, ...], m
                     stack.append((p, depth + 1))
 
     manual.sort(key=lambda x: x[0], reverse=True)
-    print(f"\nNot auto-symlinked (unsafe to symlink live; excluded from Hetzner backup): {human_bytes(sum(x[0] for x in manual))}")
+    print(f"\nNot auto-symlinked (unsafe to symlink live; excluded from zfs-backup): {human_bytes(sum(x[0] for x in manual))}")
     for sz, why, p in manual[:20]:
         print(f"  {human_bytes(sz):>10}  [{why}]  {p}")
     return 0

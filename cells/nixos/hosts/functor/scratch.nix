@@ -13,7 +13,7 @@
 #    garbage-collects orphans once a source project/worktree is deleted.
 #    `node_modules`, `.venv`, and live service caches (e.g. dither-chat/media-cache) are intentionally NOT
 #    auto-symlinked (realpath breaks workspace/venv resolution); `scratch-offload report` lists them and
-#    `hetzner-backup` excludes them from off-site backups.
+#    `zfs-backup` excludes them from off-site backups.
 #
 # zfs-scratch-dataset makes the dataset the first time, before the mount: without it, the mount failed on the switch
 # and nixos-deploy rolled the switch back. nofail, so a boot never waits on it.
