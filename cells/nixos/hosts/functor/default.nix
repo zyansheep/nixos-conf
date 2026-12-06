@@ -52,6 +52,7 @@
     services.sguru-backup # nightly restic backups of sguru's Vaultwarden and headscale, pulled over ssh
     services.zfs-backup # nightly encrypted restic backups of ZFS home snapshots to off-site storage
     services.public-demos # static demo HTTP server on 127.0.0.1:8495 + Cloudflare Tunnel
+    services.dither-chat-public # hardened Caddy edge on 127.0.0.1:8465 + Cloudflare Tunnel for chat.zyancraft.net
   ];
 
   # A deploy fails (and is switched back) if one of these was running before it and isn't after.
