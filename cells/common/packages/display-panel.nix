@@ -28,6 +28,11 @@ stdenvNoCC.mkDerivation {
       ' 2>/dev/null || echo '{"text":""}'
       exit 0
     fi
+    if ${glib.bin}/bin/gdbus call --session --dest org.zyansheep.DisplayPanel \
+      --object-path /org/zyansheep/DisplayPanel --method org.gtk.Actions.Activate \
+      toggle '[]' '{}' >/dev/null 2>&1; then
+      exit 0
+    fi
     ${systemd}/bin/systemctl --user start display-panel.service || exit $?
     exec ${glib.bin}/bin/gdbus call --session --dest org.zyansheep.DisplayPanel \
       --object-path /org/zyansheep/DisplayPanel --method org.gtk.Actions.Activate \
@@ -47,7 +52,7 @@ stdenvNoCC.mkDerivation {
   preFixup = ''
     gappsWrapperArgs+=(--prefix XDG_DATA_DIRS : ${adwaita-icon-theme}/share)
     gappsWrapperArgs+=(--prefix LD_PRELOAD : ${gtk4-layer-shell}/lib/libgtk4-layer-shell.so)
-    gappsWrapperArgs+=(--prefix PATH : ${lib.makeBinPath [ brightnessctl procps ]})
+    gappsWrapperArgs+=(--prefix PATH : ${lib.makeBinPath [ brightnessctl procps systemd ]})
     gappsWrapperArgs+=(--prefix PYTHONPATH : "${python}/${python3.sitePackages}")
   '';
   postFixup = ''
