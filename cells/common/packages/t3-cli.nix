@@ -10,7 +10,7 @@
   vulkan-loader,
   codex,
 }: let
-  version = "0.1.14-nightly.20261127.5345-z3.1";
+  version = "0.1.15-nightly.20261208.5887-z3.1";
   platform = "linux-x64";
 in
   stdenvNoCC.mkDerivation {
@@ -19,7 +19,7 @@ in
 
     src = fetchurl {
       url = "https://github.com/zyansheep/t3code/releases/download/v${version}/t3-${version}-${platform}.tar.gz";
-      hash = "sha256-crmWVJHqll1AwEwvAnoRNEN8RYjNE9NgNXMr8Xx/bLQ=";
+      hash = "sha256-wlQJ+kMXOm8JusdKf4eVm+bw8K0JgUi8nPHUjPbADmw=";
     };
     sourceRoot = "t3-${version}-${platform}";
 
