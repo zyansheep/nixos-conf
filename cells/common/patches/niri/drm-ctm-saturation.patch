@@ -1,0 +1,416 @@
+diff --git a/niri-config/src/lib.rs b/niri-config/src/lib.rs
+index 329b76696d81..3e9c4ecf933a 100644
+--- a/niri-config/src/lib.rs
++++ b/niri-config/src/lib.rs
+@@ -1176,6 +1176,7 @@ mod tests {
+                                 on_demand: true,
+                             },
+                         ),
++                        saturation: None,
+                         focus_at_startup: true,
+                         background_color: Some(
+                             Color {
+@@ -1217,6 +1218,7 @@ mod tests {
+                         ),
+                         modeline: None,
+                         variable_refresh_rate: None,
++                        saturation: None,
+                         focus_at_startup: false,
+                         background_color: None,
+                         backdrop_color: None,
+@@ -1246,6 +1248,7 @@ mod tests {
+                             },
+                         ),
+                         variable_refresh_rate: None,
++                        saturation: None,
+                         focus_at_startup: false,
+                         background_color: None,
+                         backdrop_color: None,
+diff --git a/niri-config/src/output.rs b/niri-config/src/output.rs
+index 5d6565f5d47f..b6f8874e885e 100644
+--- a/niri-config/src/output.rs
++++ b/niri-config/src/output.rs
+@@ -65,6 +65,8 @@ pub struct Output {
+     pub modeline: Option<Modeline>,
+     #[knuffel(child)]
+     pub variable_refresh_rate: Option<Vrr>,
++    #[knuffel(child, unwrap(argument))]
++    pub saturation: Option<FloatOrInt<0, 2>>,
+     #[knuffel(child)]
+     pub focus_at_startup: bool,
+     // Deprecated; use layout.background_color.
+@@ -104,6 +106,7 @@ impl Default for Output {
+             mode: None,
+             modeline: None,
+             variable_refresh_rate: None,
++            saturation: None,
+             background_color: None,
+             backdrop_color: None,
+             hot_corners: None,
+diff --git a/niri-ipc/src/lib.rs b/niri-ipc/src/lib.rs
+index 0aa3cb4f4896..ec2a8b9a2a2b 100644
+--- a/niri-ipc/src/lib.rs
++++ b/niri-ipc/src/lib.rs
+@@ -1097,6 +1097,12 @@ pub enum OutputAction {
+         #[cfg_attr(feature = "clap", command(flatten))]
+         vrr: VrrToSet,
+     },
++    /// Set the output color saturation via DRM CRTC CTM (0.0 = grayscale, 1.0 = normal).
++    Saturation {
++        /// Saturation factor between 0.0 and 2.0 (1.0 clears the CTM).
++        #[cfg_attr(feature = "clap", arg())]
++        saturation: f64,
++    },
+ }
+ 
+ /// Output mode to set.
+@@ -2036,6 +2042,14 @@ impl OutputAction {
+                 }
+                 Ok(())
+             }
++            OutputAction::Saturation { saturation } => {
++                if !saturation.is_finite() || *saturation < 0. || *saturation > 2. {
++                    return Err(format!(
++                        "saturation {saturation} must be between 0.0 and 2.0"
++                    ));
++                }
++                Ok(())
++            }
+             _ => Ok(()),
+         }
+     }
+@@ -2106,4 +2120,25 @@ mod tests {
+         assert!("-".parse::<PositionChange>().is_err());
+         assert!("10% ".parse::<PositionChange>().is_err());
+     }
++
++    #[test]
++    fn validate_output_saturation() {
++        assert!(OutputAction::Saturation { saturation: 0.0 }.validate().is_ok());
++        assert!(OutputAction::Saturation { saturation: 1.0 }.validate().is_ok());
++        assert!(OutputAction::Saturation { saturation: 2.0 }.validate().is_ok());
++        assert!(OutputAction::Saturation { saturation: -0.1 }.validate().is_err());
++        assert!(OutputAction::Saturation { saturation: 2.1 }.validate().is_err());
++        assert!(OutputAction::Saturation { saturation: f64::NAN }.validate().is_err());
++        assert!(OutputAction::Saturation { saturation: f64::INFINITY }.validate().is_err());
++
++        let req = Request::Output {
++            output: "eDP-1".to_owned(),
++            action: OutputAction::Saturation { saturation: 0.0 },
++        };
++        let json = serde_json::to_string(&req).unwrap();
++        assert_eq!(
++            json,
++            r#"{"Output":{"output":"eDP-1","action":{"Saturation":{"saturation":0.0}}}}"#
++        );
++    }
+ }
+diff --git a/src/backend/tty.rs b/src/backend/tty.rs
+index 5368c7eca0eb..e3aff12b521c 100644
+--- a/src/backend/tty.rs
++++ b/src/backend/tty.rs
+@@ -378,6 +378,7 @@ struct Surface {
+     gamma_props: Option<GammaProps>,
+     /// Gamma change to apply upon session resume.
+     pending_gamma_change: Option<Option<Vec<u16>>>,
++    ctm_props: Option<CtmProps>,
+     /// Tracy frame that goes from vblank to vblank.
+     vblank_frame: Option<tracy_client::Frame>,
+     /// Frame name for the VBlank frame.
+@@ -401,6 +402,13 @@ struct GammaProps {
+     previous_blob: Option<NonZeroU64>,
+ }
+ 
++struct CtmProps {
++    crtc: crtc::Handle,
++    ctm: property::Handle,
++    previous_blob: Option<NonZeroU64>,
++    current_saturation: Option<f64>,
++}
++
+ struct ConnectorProperties<'a> {
+     device: &'a DrmDevice,
+     connector: connector::Handle,
+@@ -702,6 +710,12 @@ impl Tty {
+                                 warn!("error restoring gamma: {err:?}");
+                             }
+                         }
++
++                        if let Some(ctm_props) = &surface.ctm_props {
++                            if let Err(err) = ctm_props.restore_ctm(&device.drm) {
++                                warn!("error restoring CTM: {err:?}");
++                            }
++                        }
+                     }
+                 }
+ 
+@@ -1332,6 +1346,18 @@ impl Tty {
+             debug!("couldn't reset gamma: {err:?}");
+         }
+ 
++        let mut ctm_props = CtmProps::new(&device.drm, crtc)
++            .map_err(|err| debug!("couldn't get CTM property: {err:?}"))
++            .ok();
++
++        // Apply configured saturation (or reset CTM in case it was set before).
++        if let Some(ctm_props) = &mut ctm_props {
++            let target_saturation = config.saturation.map(|s| s.0);
++            if let Err(err) = ctm_props.set_saturation(&device.drm, target_saturation) {
++                debug!("couldn't initialize CTM: {err:?}");
++            }
++        }
++
+         let surface = device
+             .drm
+             .create_surface(crtc, mode, &[connector.handle()])?;
+@@ -1532,6 +1558,7 @@ impl Tty {
+             dmabuf_feedback,
+             gamma_props,
+             pending_gamma_change: None,
++            ctm_props,
+             vblank_frame: None,
+             vblank_frame_name,
+             time_since_presentation_plot_name,
+@@ -1589,6 +1616,14 @@ impl Tty {
+ 
+         debug!("disconnecting connector: {:?}", surface.name.connector);
+ 
++        if let Some(ctm_props) = surface.ctm_props {
++            if let Some(blob) = ctm_props.previous_blob {
++                if let Err(err) = device.drm.destroy_property_blob(blob.get()) {
++                    warn!("error destroying CTM blob on disconnect: {err:?}");
++                }
++            }
++        }
++
+         let output = niri
+             .global_space
+             .outputs()
+@@ -2390,6 +2425,18 @@ impl Tty {
+                     continue;
+                 }
+ 
++                if let Some(ctm_props) = &mut surface.ctm_props {
++                    let target_saturation = normalize_saturation(config.saturation.map(|s| s.0));
++                    if ctm_props.current_saturation != target_saturation {
++                        if let Err(err) = ctm_props.set_saturation(&device.drm, target_saturation) {
++                            warn!(
++                                "output {:?}: error setting CTM saturation: {err:?}",
++                                surface.name.connector
++                            );
++                        }
++                    }
++                }
++
+                 // Check if we need to change the mode.
+                 let Some(connector) = device.drm_scanner.connectors().get(&surface.connector)
+                 else {
+@@ -2722,6 +2769,134 @@ impl GammaProps {
+     }
+ }
+ 
++fn normalize_saturation(saturation: Option<f64>) -> Option<f64> {
++    saturation
++        .filter(|s| s.is_finite())
++        .map(|s| s.clamp(0.0, 2.0))
++        .filter(|&s| (s - 1.0).abs() >= 1e-6)
++}
++
++/// Encode an f64 into Linux DRM's s31.32 sign-magnitude format (not two's complement).
++fn f64_to_drm_s31_32(v: f64) -> u64 {
++    if v == 0.0 || !v.is_finite() {
++        return 0;
++    }
++    const SCALE: f64 = (1u64 << 32) as f64;
++    const MAG_MASK: u64 = (1u64 << 63) - 1;
++    let mag = (v.abs() * SCALE).round().min(MAG_MASK as f64) as u64 & MAG_MASK;
++    if v.is_sign_negative() && mag != 0 {
++        mag | (1u64 << 63)
++    } else {
++        mag
++    }
++}
++
++/// Build a 3x3 Rec.709 saturation CTM (`0.0` = grayscale, `1.0` = identity).
++fn saturation_ctm_matrix(saturation: f64) -> [u64; 9] {
++    // Rec.709 luma weights sum to 1.0000 exactly (and to 2^32 exactly after rounding).
++    const WR: f64 = 0.2126;
++    const WG: f64 = 0.7152;
++    const WB: f64 = 0.0722;
++    let inv = 1.0 - saturation;
++    let r = inv * WR;
++    let g = inv * WG;
++    let b = inv * WB;
++    [
++        r + saturation, g, b,
++        r, g + saturation, b,
++        r, g, b + saturation,
++    ]
++    .map(f64_to_drm_s31_32)
++}
++
++impl CtmProps {
++    fn new(device: &DrmDevice, crtc: crtc::Handle) -> anyhow::Result<Self> {
++        let props = device
++            .get_properties(crtc)
++            .context("error getting properties")?;
++        for (prop, _) in props {
++            let Ok(info) = device.get_property(prop) else {
++                continue;
++            };
++            if info.name().to_str() == Ok("CTM") {
++                ensure!(
++                    matches!(info.value_type(), property::ValueType::Blob),
++                    "wrong CTM value type"
++                );
++                return Ok(Self {
++                    crtc,
++                    ctm: prop,
++                    previous_blob: None,
++                    current_saturation: None,
++                });
++            }
++        }
++        anyhow::bail!("missing CTM property");
++    }
++
++    fn set_saturation(
++        &mut self,
++        device: &DrmDevice,
++        saturation: Option<f64>,
++    ) -> anyhow::Result<()> {
++        let _span = tracy_client::span!("CtmProps::set_saturation");
++        let normalized = normalize_saturation(saturation);
++
++        let blob = if let Some(sat) = normalized {
++            #[allow(non_camel_case_types)]
++            #[repr(C)]
++            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
++            struct drm_color_ctm {
++                matrix: [u64; 9],
++            }
++
++            let mut data = [drm_color_ctm {
++                matrix: saturation_ctm_matrix(sat),
++            }];
++            let data = cast_slice_mut(&mut data);
++
++            let blob = drm_ffi::mode::create_property_blob(device.as_fd(), data)
++                .context("error creating CTM property blob")?;
++            NonZeroU64::new(u64::from(blob.blob_id))
++        } else {
++            None
++        };
++
++        {
++            let _span = tracy_client::span!("set_property");
++            let blob_id = blob.map(NonZeroU64::get).unwrap_or(0);
++            device
++                .set_property(self.crtc, self.ctm, property::Value::Blob(blob_id).into())
++                .context("error setting CTM")
++                .inspect_err(|_| {
++                    if blob_id != 0 {
++                        if let Err(err) = device.destroy_property_blob(blob_id) {
++                            warn!("error destroying CTM property blob: {err:?}");
++                        }
++                    }
++                })?;
++        }
++
++        if let Some(prev) = mem::replace(&mut self.previous_blob, blob) {
++            if let Err(err) = device.destroy_property_blob(prev.get()) {
++                warn!("error destroying previous CTM blob: {err:?}");
++            }
++        }
++        self.current_saturation = normalized;
++
++        Ok(())
++    }
++
++    fn restore_ctm(&self, device: &DrmDevice) -> anyhow::Result<()> {
++        let _span = tracy_client::span!("CtmProps::restore_ctm");
++        let blob = self.previous_blob.map(NonZeroU64::get).unwrap_or(0);
++        device
++            .set_property(self.crtc, self.ctm, property::Value::Blob(blob).into())
++            .context("error setting CTM")?;
++        Ok(())
++    }
++}
++
+ fn primary_node_from_render_node(path: &Path) -> Option<(DrmNode, DrmNode)> {
+     match DrmNode::from_path(path) {
+         Ok(node) => {
+@@ -3435,7 +3610,10 @@ mod tests {
+     use niri_config::output::Modeline;
+     use niri_ipc::{HSyncPolarity, VSyncPolarity};
+ 
+-    use crate::backend::tty::{calculate_drm_mode_from_modeline, calculate_mode_cvt};
++    use crate::backend::tty::{
++        calculate_drm_mode_from_modeline, calculate_mode_cvt, f64_to_drm_s31_32,
++        normalize_saturation, saturation_ctm_matrix,
++    };
+ 
+     #[test]
+     fn test_calculate_drmmode_from_modeline() {
+@@ -3575,4 +3753,43 @@ mod tests {
+         }
+         "#);
+     }
++
++    #[test]
++    fn test_f64_to_drm_s31_32() {
++        assert_eq!(f64_to_drm_s31_32(0.0), 0);
++        assert_eq!(f64_to_drm_s31_32(-0.0), 0);
++        assert_eq!(f64_to_drm_s31_32(f64::NAN), 0);
++        assert_eq!(f64_to_drm_s31_32(1.0), 1u64 << 32);
++        assert_eq!(f64_to_drm_s31_32(0.5), 1u64 << 31);
++        // Sign-magnitude (bit 63 set, magnitude in low 63 bits).
++        assert_eq!(f64_to_drm_s31_32(-0.5), (1u64 << 63) | (1u64 << 31));
++        assert_eq!(f64_to_drm_s31_32(-1.0), (1u64 << 63) | (1u64 << 32));
++    }
++
++    #[test]
++    fn test_saturation_ctm_matrix() {
++        // Identity at s = 1.0.
++        let id = saturation_ctm_matrix(1.0);
++        let one = 1u64 << 32;
++        assert_eq!(id, [one, 0, 0, 0, one, 0, 0, 0, one]);
++
++        // Grayscale at s = 0.0: all rows equal Rec.709 weights and sum exactly to 1.0 (2^32).
++        let gray = saturation_ctm_matrix(0.0);
++        assert_eq!(&gray[0..3], &gray[3..6]);
++        assert_eq!(&gray[0..3], &gray[6..9]);
++        assert_eq!(gray[0] + gray[1] + gray[2], one);
++
++        // Oversaturation at s = 1.5 produces negative off-diagonal terms (sign bit set).
++        let boost = saturation_ctm_matrix(1.5);
++        assert_eq!(boost[0] >> 63, 0);
++        assert_eq!(boost[1] >> 63, 1);
++        assert_eq!(boost[2] >> 63, 1);
++
++        // Normalization clears near-1.0 and clamps out-of-range values.
++        assert_eq!(normalize_saturation(None), None);
++        assert_eq!(normalize_saturation(Some(1.0)), None);
++        assert_eq!(normalize_saturation(Some(0.0)), Some(0.0));
++        assert_eq!(normalize_saturation(Some(-0.5)), Some(0.0));
++        assert_eq!(normalize_saturation(Some(3.0)), Some(2.0));
++    }
+ }
+diff --git a/src/niri.rs b/src/niri.rs
+index ec40e01c140b..870c6f889416 100644
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -1925,6 +1925,13 @@ impl State {
+                     None
+                 }
+             }
++            niri_ipc::OutputAction::Saturation { saturation } => {
++                config.saturation = if (saturation - 1.).abs() < 1e-6 {
++                    None
++                } else {
++                    Some(FloatOrInt(saturation))
++                }
++            }
+         });
+ 
+         self.reload_output_config();
