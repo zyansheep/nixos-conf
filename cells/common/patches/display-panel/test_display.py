@@ -1,6 +1,9 @@
 import importlib.util
+import json
 import os
+import socket
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,8 +59,8 @@ def make_fake_panel(**overrides):
         intensity=Mock(),
         kelvin=Mock(),
         gray=Mock(),
+        gray_note=Mock(),
         monitors=None,
-        overlays={},
         updating=False,
         focused_once=False,
         dragging_brightness=False,
@@ -73,6 +76,7 @@ def make_fake_panel(**overrides):
         gamma_available=True,
         gamma_starting=False,
         gamma_error=None,
+        gray_error=None,
         bus=None,
     )
     p.window.get_visible.return_value = True
@@ -82,13 +86,13 @@ def make_fake_panel(**overrides):
     p.intensity.get_value.return_value = 60.0
     p.gray.get_active.return_value = False
     for name in (
-        "cancel_timer", "busy", "sync_brightness", "update_night_ui", "sync_widgets",
-        "poll_brightness", "flush_save", "signal_waybar", "set_option",
+        "cancel_timer", "busy", "sync_brightness", "update_night_ui", "update_gray_ui",
+        "sync_widgets", "poll_brightness", "flush_save", "signal_waybar", "set_option",
         "intensity_changed", "flush_intensity", "flush_temperature",
         "brightness_changed", "flush_brightness", "brightness_done",
         "focus_changed", "dismiss_if_unfocused", "close", "toggle",
         "gamma_appeared", "gamma_vanished", "ensure_gamma_daemon",
-        "apply_temperature", "current_monitors", "sync_overlays", "apply_grayscale",
+        "apply_temperature", "reapply_after_hotplug", "apply_grayscale",
     ):
         setattr(p, name, getattr(panel.DisplayPanel, name).__get__(p, panel.DisplayPanel))
     p.spawn_async = Mock(return_value=Mock())
@@ -207,35 +211,85 @@ class BehaviorTest(unittest.TestCase):
         )
         self.assertIn("starting daemon", p.kelvin.set_text.call_args.args[0])
 
-    def test_multi_monitor_overlays_add_and_remove(self):
-        m1, m2 = object(), object()
-        mon_list = [m1, m2]
-        monitors = SimpleNamespace(
-            get_n_items=lambda: len(mon_list),
-            get_item=lambda i: mon_list[i],
-        )
-        created = {}
+    def test_niri_saturation_ipc_multi_output_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = os.path.join(tmp, "niri.sock")
+            received = []
+            mode = {"fail_parse": False}
 
-        def fake_make(mon):
-            w = Mock()
-            created[mon] = w
-            return w
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(8)
 
-        p = make_fake_panel(
-            state={"night": False, "intensity": 60, "grayscale": True},
-            monitors=monitors,
-            make_overlay=fake_make,
-        )
-        p.sync_overlays()
-        self.assertEqual(set(p.overlays.keys()), {m1, m2})
-        created[m1].set_visible.assert_called_with(True)
-        created[m2].set_visible.assert_called_with(True)
+            def serve():
+                while True:
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:
+                        break
+                    with conn:
+                        data = b""
+                        while not data.endswith(b"\n"):
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            data += chunk
+                        req = json.loads(data.decode())
+                        received.append(req)
+                        if req == "Outputs":
+                            reply = {"Ok": {"Outputs": {"eDP-1": {}, "DP-1": {}}}}
+                        elif mode["fail_parse"]:
+                            reply = {"Err": "error parsing request"}
+                        else:
+                            reply = {"Ok": {"OutputConfigChanged": "Applied"}}
+                        conn.sendall((json.dumps(reply) + "\n").encode())
 
-        # Remove m2 -> its overlay is destroyed.
-        mon_list.pop()
-        p.sync_overlays()
-        self.assertEqual(set(p.overlays.keys()), {m1})
-        created[m2].destroy.assert_called_once()
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            try:
+                ok, err = panel.set_niri_saturation(0.0, socket_path=sock_path)
+                self.assertTrue(ok)
+                self.assertIsNone(err)
+                self.assertEqual(received[0], "Outputs")
+                self.assertEqual(
+                    received[1:],
+                    [
+                        {"Output": {"output": "eDP-1", "action": {"Saturation": {"saturation": 0.0}}}},
+                        {"Output": {"output": "DP-1", "action": {"Saturation": {"saturation": 0.0}}}},
+                    ],
+                )
+
+                mode["fail_parse"] = True
+                ok, err = panel.set_niri_saturation(0.0, socket_path=sock_path)
+                self.assertFalse(ok)
+                self.assertIn("restart niri", err)
+            finally:
+                srv.close()
+
+        ok, err = panel.set_niri_saturation(0.0, socket_path="")
+        self.assertFalse(ok)
+        self.assertIn("NIRI_SOCKET", err)
+
+    def test_apply_grayscale_updates_error_note_and_hotplug_reapplies(self):
+        p = make_fake_panel(state={"night": False, "intensity": 60, "grayscale": True})
+        with patch.object(panel, "set_niri_saturation", return_value=(False, "restart niri")):
+            p.apply_grayscale()
+        p.gray_note.set_text.assert_called_with("Grayscale unavailable (restart niri)")
+        p.gray_note.set_visible.assert_called_with(True)
+
+        # Turning grayscale off hides any error note and requests saturation 1.0.
+        p.state["grayscale"] = False
+        with patch.object(panel, "set_niri_saturation", return_value=(True, None)) as mock_sat:
+            p.apply_grayscale()
+        mock_sat.assert_called_once_with(1.0)
+        p.gray_note.set_visible.assert_called_with(False)
+
+        # Hotplug reapplies both temperature and grayscale.
+        p.apply_temperature = Mock()
+        p.apply_grayscale = Mock()
+        p.reapply_after_hotplug()
+        p.apply_temperature.assert_called_once_with(allow_start=False)
+        p.apply_grayscale.assert_called_once_with()
 
 
 if __name__ == "__main__":

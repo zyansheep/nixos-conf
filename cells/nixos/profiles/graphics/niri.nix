@@ -217,8 +217,8 @@ in {
     };
   };
 
-  # Resident brightness / night light / grayscale popup. It also owns the
-  # grayscale overlay, so it restores saved modes at login.
+  # Resident brightness / night light / grayscale popup. Restores saved night
+  # light (wl-gammarelay) and hardware DRM CTM grayscale (via niri IPC) at login.
   systemd.user.services.display-panel = {
     description = "Resident display control popup";
     wantedBy = [ "graphical-session.target" ];
@@ -313,8 +313,17 @@ in {
   # Will be exposed through DBus to programs willing to store secrets.
   services.gnome.gnome-keyring.enable = true;
 
-  # Enable Niri window manager
-  programs.niri.enable = true;
+  # Enable Niri window manager, patched to expose per-output hardware DRM CTM
+  # saturation (`niri msg output <name> saturation <0..2>`) for zero-overhead
+  # grayscale that preserves direct scanout and composes with GAMMA_LUT night light.
+  programs.niri = {
+    enable = true;
+    package = pkgs.niri.overrideAttrs (old: {
+      patches = (old.patches or []) ++ [
+        ../../../common/patches/niri/drm-ctm-saturation.patch
+      ];
+    });
+  };
 
   # Manage niri as a uwsm-wrapped Wayland session.
   programs.uwsm.enable = true;

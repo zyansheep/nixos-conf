@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Layer-shell display popup: backlight, night light (wl-gammarelay-rs) and grayscale.
 
-Grayscale maps a full-screen, input-less overlay per monitor in the "grayscale-filter"
-namespace; a niri layer rule desaturates everything behind it (non-xray background effect).
+Grayscale drives niri's hardware DRM CRTC CTM (`OutputAction::Saturation`) over
+`$NIRI_SOCKET` — zero shader/VRAM overhead, preserves DRM direct scanout, and
+composes cleanly with `wl-gammarelay`'s `GAMMA_LUT` night light in display hardware.
 """
 import json
 import os
+import socket
 from pathlib import Path
 
 import gi
@@ -14,7 +16,6 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk4LayerShell", "1.0")
-import cairo  # noqa: E402
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Gtk4LayerShell as GtkLayerShell  # noqa: E402
 
 # GTK and the layer shell are loaded: drop LD_PRELOAD so child processes
@@ -67,16 +68,60 @@ def brightness_percent(device):
     return round(100 * current / maximum) if maximum > 0 else None
 
 
-def clear_input_region(window):
-    """Give a layer-shell overlay an empty input region so pointer events pass through."""
-    surface = window.get_surface()
-    if surface is not None:
-        surface.set_input_region(cairo.Region())
+def niri_ipc(request, socket_path=None):
+    """Send one newline-delimited JSON request to niri's IPC socket."""
+    path = socket_path if socket_path is not None else os.environ.get("NIRI_SOCKET")
+    if not path:
+        raise OSError("NIRI_SOCKET is not set")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(1.0)
+        sock.connect(path)
+        sock.sendall((json.dumps(request) + "\n").encode())
+        sock.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    lines = b"".join(chunks).decode().splitlines()
+    if not lines:
+        raise OSError("empty reply from niri")
+    return json.loads(lines[0])
+
+
+def set_niri_saturation(saturation, socket_path=None):
+    """Apply hardware DRM CTM saturation (0.0..2.0) to all connected niri outputs."""
+    try:
+        reply = niri_ipc("Outputs", socket_path=socket_path)
+    except (OSError, ValueError) as err:
+        return False, f"niri IPC unavailable ({err})"
+    if "Err" in reply:
+        return False, str(reply["Err"])
+    outputs = reply.get("Ok", {}).get("Outputs", {})
+    if not outputs:
+        return True, None
+    for name in outputs:
+        req = {
+            "Output": {
+                "output": name,
+                "action": {"Saturation": {"saturation": float(saturation)}},
+            }
+        }
+        try:
+            r = niri_ipc(req, socket_path=socket_path)
+        except (OSError, ValueError) as err:
+            return False, f"niri IPC error ({err})"
+        if "Err" in r:
+            msg = str(r["Err"])
+            if "error parsing request" in msg or "unknown variant" in msg:
+                return False, "restart niri to enable hardware grayscale"
+            return False, msg
+    return True, None
 
 
 CSS = b"""
 window { background: transparent; }
-window#grayscale-overlay { background: rgba(0, 0, 0, 0.004); }
 #display-card { background: @menu_bg; color: @menu_fg; border: 1px solid @menu_border;
                 border-left-color: @menu_border_strong; border-radius: 12px;
                 padding: 12px; font-family: sans-serif; font-size: 14px; }
@@ -94,7 +139,6 @@ class DisplayPanel(Adw.Application):
         self.device = backlight()
         self.window = None
         self.monitors = None
-        self.overlays = {}
         self.updating = False
         self.focused_once = False
         self.dragging_brightness = False
@@ -110,6 +154,7 @@ class DisplayPanel(Adw.Application):
         self.gamma_available = False
         self.gamma_starting = False
         self.gamma_error = None
+        self.gray_error = None
         self.bus = None
         self.bus_watch_id = 0
         self.connect("startup", self.startup)
@@ -132,7 +177,7 @@ class DisplayPanel(Adw.Application):
         self.build_window()
         self.monitors = display.get_monitors()
         self.monitors.connect("items-changed", self.monitors_changed)
-        self.sync_overlays()
+        self.apply_grayscale()
         # Warm the renderer and layout so the first click opens instantly.
         self.window.realize()
         self.window.get_content().measure(Gtk.Orientation.VERTICAL, -1)
@@ -150,9 +195,6 @@ class DisplayPanel(Adw.Application):
         if self.bus_watch_id:
             Gio.bus_unwatch_name(self.bus_watch_id)
             self.bus_watch_id = 0
-        for overlay in self.overlays.values():
-            overlay.destroy()
-        self.overlays.clear()
 
     def cancel_timer(self, attr):
         timer_id = getattr(self, attr)
@@ -190,8 +232,7 @@ class DisplayPanel(Adw.Application):
         self.window.set_default_size(1, 1)
         GtkLayerShell.init_for_window(self.window)
         GtkLayerShell.set_namespace(self.window, "display-panel")
-        # Sit on TOP (above windows and Waybar on BOTTOM) so grayscale-filter on
-        # OVERLAY consistently covers the popup whether opened before or after it.
+        # Sit on TOP (above normal windows and Waybar on BOTTOM).
         GtkLayerShell.set_layer(self.window, GtkLayerShell.Layer.TOP)
         GtkLayerShell.set_keyboard_mode(self.window, GtkLayerShell.KeyboardMode.ON_DEMAND)
         GtkLayerShell.set_exclusive_zone(self.window, -1)
@@ -235,7 +276,11 @@ class DisplayPanel(Adw.Application):
 
         self.gray = Gtk.Switch(valign=Gtk.Align.CENTER)
         self.gray.connect("notify::active", lambda s, _p: self.set_option("grayscale", s.get_active()))
-        card.append(self.row("color-select-symbolic", "Grayscale", self.gray))
+        self.gray_note = Gtk.Label(xalign=0, visible=False)
+        self.gray_note.add_css_class("muted")
+        gray_row = self.row("color-select-symbolic", "Grayscale", self.gray)
+        gray_row.append(self.gray_note)
+        card.append(gray_row)
         self.window.set_content(card)
         width = card.measure(Gtk.Orientation.HORIZONTAL, -1).natural
         self.window.set_default_size(width, card.measure(Gtk.Orientation.VERTICAL, width).natural)
@@ -353,6 +398,13 @@ class DisplayPanel(Adw.Application):
         else:
             self.kelvin.set_text(f"Color temperature: {temperature(self.state)} K")
 
+    def update_gray_ui(self):
+        if self.gray_error and self.state["grayscale"]:
+            self.gray_note.set_text(f"Grayscale unavailable ({self.gray_error})")
+            self.gray_note.set_visible(True)
+        else:
+            self.gray_note.set_visible(False)
+
     def sync_widgets(self):
         self.sync_brightness()
         self.updating = True
@@ -364,6 +416,7 @@ class DisplayPanel(Adw.Application):
             self.update_night_ui()
             if self.gray.get_active() != self.state["grayscale"]:
                 self.gray.set_active(self.state["grayscale"])
+            self.update_gray_ui()
         finally:
             self.updating = False
 
@@ -514,68 +567,24 @@ class DisplayPanel(Adw.Application):
         if self.pending_brightness is not None:
             self.flush_brightness()
 
-    # --- grayscale overlay -------------------------------------------------------
-    def make_overlay(self, monitor):
-        overlay = Gtk.Window(application=self, title="Grayscale filter")
-        overlay.set_name("grayscale-overlay")
-        overlay.set_decorated(False)
-        # GTK skips frames for a fully transparent window, so the background is
-        # rgba(0,0,0,1/255) (see CSS); niri needs a committed buffer to apply the effect.
-        overlay.set_child(Gtk.Box(hexpand=True, vexpand=True, can_target=False))
-        GtkLayerShell.init_for_window(overlay)
-        GtkLayerShell.set_namespace(overlay, "grayscale-filter")
-        GtkLayerShell.set_layer(overlay, GtkLayerShell.Layer.OVERLAY)
-        GtkLayerShell.set_keyboard_mode(overlay, GtkLayerShell.KeyboardMode.NONE)
-        GtkLayerShell.set_exclusive_zone(overlay, -1)
-        if monitor is not None:
-            GtkLayerShell.set_monitor(overlay, monitor)
-        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM,
-                     GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
-            GtkLayerShell.set_anchor(overlay, edge, True)
-        # Empty input region: re-apply on every realize and map so clicks always pass through.
-        overlay.connect("realize", clear_input_region)
-        overlay.connect("map", clear_input_region)
-        overlay.connect(
-            "destroy",
-            lambda w, m=monitor: self.overlays.pop(m, None) if self.overlays.get(m) is w else None,
-        )
-        return overlay
-
-    def current_monitors(self):
-        if self.monitors is None:
-            return [None]
-        items = [self.monitors.get_item(i) for i in range(self.monitors.get_n_items())]
-        return items or [None]
-
-    def sync_overlays(self):
-        wanted = self.current_monitors()
-        wanted_set = set(wanted)
-        for mon in list(self.overlays):
-            if mon not in wanted_set:
-                self.overlays.pop(mon).destroy()
-        for mon in wanted:
-            if mon not in self.overlays:
-                self.overlays[mon] = self.make_overlay(mon)
-        self.apply_grayscale()
-
+    # --- hardware DRM CTM grayscale (via niri IPC) -------------------------------
     def monitors_changed(self, *_):
-        self.sync_overlays()
-        # Re-apply temperature shortly after hotplug in case wl-gammarelay bound a new output.
+        # Re-apply temperature and CTM saturation shortly after hotplug so newly
+        # connected outputs pick up both wl-gammarelay and grayscale state.
         self.cancel_timer("monitor_temp_timer")
         self.monitor_temp_timer = GLib.timeout_add(300, self.reapply_after_hotplug)
 
     def reapply_after_hotplug(self):
         self.monitor_temp_timer = 0
         self.apply_temperature(allow_start=False)
+        self.apply_grayscale()
         return False
 
     def apply_grayscale(self):
-        visible = self.state["grayscale"]
-        if visible and not self.overlays:
-            for mon in self.current_monitors():
-                self.overlays[mon] = self.make_overlay(mon)
-        for overlay in list(self.overlays.values()):
-            overlay.set_visible(visible)
+        saturation = 0.0 if self.state["grayscale"] else 1.0
+        ok, err = set_niri_saturation(saturation)
+        self.gray_error = None if ok else err
+        self.update_gray_ui()
 
 
 if __name__ == "__main__":
