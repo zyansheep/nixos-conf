@@ -40,12 +40,18 @@ real input in the background compositor and look at what it did.
 
 ## Where to work: a worktree, then a review branch
 
-Make changes in a worktree of this repo off `origin/main` (`git worktree add ../nixos-conf-<topic> -b <topic> origin/main`),
-never in `~/nixos-conf`: it may hold the user's uncommitted work, and nixos-deploy reads it. Build the hosts you
-touched there (`nix build --no-link .#nixosConfigurations.<host>.config.system.build.toplevel`). Commits must be
-signed (nixos-deploy deploys only signed commits): `git -c gpg.format=ssh -c user.signingkey=$HOME/.ssh/id_ed25519.pub
-commit -S`. A commit on main reaches both hosts by itself (README: nixos-ci, then nixos-deploy, functor first), so
-merging to main is deploying.
+Make changes in a worktree of this repo off `origin/main`, never in `~/nixos-conf`: it may hold the user's uncommitted
+work, and nixos-deploy reads it. Create one with `nixos-worktree new <topic>`, which puts it under
+`~/.cache/nixos-conf-worktrees/<topic>` and initializes submodules (`cells/common/vendor/nm-sidebar`) from the local
+reference so `nix build` works right away (or pass `--reference ~/nixos-conf/cells/common/vendor/nm-sidebar` to
+`git submodule update --init` if creating one manually). Clean worktrees under `~/.cache/nixos-conf-worktrees/` whose
+HEAD is merged into `origin/main` are pruned automatically after deploys (or on demand with `nixos-worktree prune`;
+`--all` also cleans legacy `~/nixos-conf-*` worktrees).
+
+Build the hosts you touched there (`nix build --no-link .#nixosConfigurations.<host>.config.system.build.toplevel`).
+Commits must be signed (nixos-deploy deploys only signed commits): `git -c gpg.format=ssh -c
+user.signingkey=$HOME/.ssh/id_ed25519.pub commit -S`. A commit on main reaches both hosts by itself (README: nixos-ci,
+then nixos-deploy, functor first), so merging to main is deploying.
 
 Don't push to main: since nixos-deploy.requireApprovals, a commit pushed straight to main blocks every deploy after it
 until the user approves deploying it by hand. Push your branch as `review/<topic>` (`git push origin HEAD:refs/heads/review/<topic>`). Once
