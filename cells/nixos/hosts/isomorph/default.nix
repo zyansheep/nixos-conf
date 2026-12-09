@@ -228,7 +228,7 @@
   # z3-autoupdate relaunches the desktop app after a switch, if it was running.
   z3-autoupdate.desktopApp = true;
   # A deploy fails (and is switched back) if one of these was running before it and isn't after.
-  nixos-deploy.checkUnits = ["wayland-wm@niri.service" "waybar.service" "vicinae.service" "swaync.service" "pipewire.service"];
+  nixos-deploy.checkUnits = ["wayland-wm@niri.service" "waybar.service" "vicinae.service" "swaync.service" "pipewire.service" "display-panel.service" "wl-gammarelay.service"];
   # Answers approvals from the page with a finger on the reader (pair once: sudo desk-signer-pair LINK).
   dither-approvals.deskSigner.enable = true;
 

@@ -1,7 +1,8 @@
 # nixos-deploy: keep each host on the newest commit of main that nixos-ci built for it, the way dither-chat's
 # deployer does: only green commits, checked after the switch, rolled back if a check fails.
 #
-# Every 15 minutes (a user service of zyansheep's):
+# Every 5 minutes (a user service of zyansheep's, plus immediately on the CI host when nixos-ci finishes building
+# main, and on laptops when AC power connects while an update is waiting):
 #   1. Where this host stands: the commit it runs (`nixos-version --configuration-revision`), or, for a local build
 #      (`nrb` from a tree with uncommitted changes, "<rev>-dirty"), the commit `rebuild` recorded for the tree it
 #      built (core.rebuild; /var/lib/nixos-deploy/local-builds). Its base is where that meets main.
@@ -16,9 +17,10 @@
 #   4. A local build is never switched away from while main lacks its changes: the candidate must have, for every
 #      file the local build changed, the same contents (nixos-deploy.liveFiles excepted). Otherwise it waits and
 #      says so once; `nixos-deploy drop-local` lets it go anyway, and `nrb` from a tree with main merged in moves on.
-#   5. It waits only for what a switch itself disturbs: no builds running, on AC power. Agent runs and someone at
-#      the machine don't hold it: a switch restarts no T3 server (their units have restartIfChanged = false), and
-#      z3-autoupdate restarts Z3 Code on its own gates (`nixos-deploy busy --restart`).
+#   5. It waits only for what a switch itself disturbs: no builds running, and AC power or battery at least
+#      nixos-deploy.minBatteryPercent (default 40%). Agent runs and someone at the machine don't hold it: a switch
+#      restarts no T3 server (their units have restartIfChanged = false), and z3-autoupdate restarts Z3 Code on its
+#      own gates (`nixos-deploy busy --restart`).
 #   6. It switches to nixos-ci's store path, through update-manager-switch@ (fetched from functor's cache with
 #      signatures checked). ~/nixos-conf is fast-forwarded too when it can be, but needn't be.
 #   7. Checks: no unit failed that hadn't before, every unit in nixos-deploy.checkUnits that was active still is,
@@ -65,6 +67,165 @@
   allowedSigners = ../../../home/profiles/_files/git-allowed-signers;
   dither = config.dither-approvals or null;
 
+  # Helper for creating and cleaning up nixos-conf worktrees under ~/.cache/nixos-conf-worktrees
+  # instead of scattering sibling directories in ~/. Automatically initializes submodules from
+  # ~/nixos-conf so `nix build` works with `?submodules=1`.
+  worktreeCli = pkgs.writeShellApplication {
+    name = "nixos-worktree";
+    runtimeInputs = with pkgs; [coreutils git];
+    text = ''
+      conf=$HOME/nixos-conf
+      cache=''${XDG_CACHE_HOME:-$HOME/.cache}
+      root=$cache/nixos-conf-worktrees
+
+      die() { echo "nixos-worktree: $*" >&2; exit 1; }
+
+      cmd_new() {
+        local topic=''${1:-} base=''${2:-origin/main} dir sm_path
+        [ -n "$topic" ] || die "usage: nixos-worktree new <topic> [base]"
+        if [[ ! $topic =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ $topic == *..* ]]; then
+          die "invalid topic '$topic' (use letters, digits, '.', '_' or '-')"
+        fi
+        dir=$root/$topic
+        [ ! -e "$dir" ] || die "already exists: $dir"
+        if [[ $base == origin/* ]]; then
+          git -C "$conf" fetch --quiet origin main 2>/dev/null || true
+        fi
+        mkdir -p "$root"
+        git -C "$conf" worktree add --quiet "$dir" -b "$topic" "$base"
+        while read -r _ sm_path; do
+          [ -n "$sm_path" ] || continue
+          if [ -e "$conf/$sm_path/.git" ]; then
+            git -C "$dir" submodule update --quiet --init --recursive --reference "$conf/$sm_path" -- "$sm_path"
+          else
+            git -C "$dir" submodule update --quiet --init --recursive -- "$sm_path"
+          fi
+        done < <(git -C "$dir" config --file .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+        printf '%s\n' "$dir"
+      }
+
+      cmd_list() {
+        local wt="" head="" branch="" locked=0 bare=0 dirty merged line st
+        emit() {
+          [ -n "$wt" ] || return 0
+          if [ "$bare" = 1 ]; then
+            printf '%-58s %-24s %-7s %s\n' "$wt" "(bare)" "-" "-"
+            return 0
+          fi
+          if [ ! -d "$wt" ]; then
+            dirty="missing"
+          elif st=$(git -C "$wt" status --porcelain --ignore-submodules=none 2>/dev/null); then
+            if [ -z "$st" ]; then dirty="clean"; else dirty="dirty"; fi
+          else
+            dirty="error"
+          fi
+          if [ "$wt" = "$conf" ]; then
+            merged="main-tree"
+          elif [ -n "$head" ] && git -C "$conf" merge-base --is-ancestor "$head" origin/main 2>/dev/null; then
+            merged="merged"
+          else
+            merged="unmerged"
+          fi
+          [ "$locked" = 1 ] && merged="$merged (locked)"
+          printf '%-58s %-24s %-7s %s\n' "$wt" "''${branch:-detached}" "$dirty" "$merged"
+        }
+        while IFS= read -r line; do
+          case $line in
+            "")
+              emit
+              wt="" head="" branch="" locked=0 bare=0
+              ;;
+            "worktree "*) wt=''${line#worktree } ;;
+            "HEAD "*) head=''${line#HEAD } ;;
+            "branch refs/heads/"*) branch=''${line#branch refs/heads/} ;;
+            "locked"*) locked=1 ;;
+            "bare") bare=1 ;;
+          esac
+        done < <(git -C "$conf" worktree list --porcelain; echo)
+      }
+
+      cmd_prune() {
+        local all=0 dry_run=0 do_fetch=1 quiet=0 arg p c
+        local active_cwds=()
+        for arg in "$@"; do
+          case $arg in
+            --all) all=1 ;;
+            --dry-run) dry_run=1 ;;
+            --no-fetch) do_fetch=0 ;;
+            --quiet) quiet=1 ;;
+            *) die "usage: nixos-worktree prune [--all] [--dry-run] [--no-fetch] [--quiet]" ;;
+          esac
+        done
+        if [ "$do_fetch" = 1 ]; then
+          git -C "$conf" fetch --quiet origin main 2>/dev/null || true
+        fi
+        git -C "$conf" worktree prune 2>/dev/null || true
+        for p in /proc/[0-9]*/cwd; do
+          c=$(readlink "$p" 2>/dev/null) || continue
+          active_cwds+=("$c")
+        done
+        in_use() {
+          local cur
+          for cur in "''${active_cwds[@]}"; do
+            if [ "$cur" = "$1" ] || [[ $cur == "$1/"* ]]; then
+              return 0
+            fi
+          done
+          return 1
+        }
+
+        local wt="" head="" branch="" locked=0 bare=0 line st
+        maybe_remove() {
+          [ -n "$wt" ] || return 0
+          [ "$wt" != "$conf" ] || return 0
+          [ "$bare" = 0 ] && [ "$locked" = 0 ] || return 0
+          if [ "$all" = 1 ]; then
+            [[ $wt == "$root/"* || $wt == "$HOME/nixos-conf-"* || $wt == "$cache/nixos-conf-"* ]] || return 0
+          else
+            [[ $wt == "$root/"* ]] || return 0
+          fi
+          [ -d "$wt" ] || return 0
+          if in_use "$wt"; then return 0; fi
+          st=$(git -C "$wt" status --porcelain --ignore-submodules=none 2>/dev/null) || return 0
+          [ -z "$st" ] || return 0
+          [ -n "$head" ] || return 0
+          git -C "$conf" merge-base --is-ancestor "$head" origin/main 2>/dev/null || return 0
+          if [ "$dry_run" = 1 ]; then
+            echo "would remove $wt''${branch:+ (branch $branch)}"
+            return 0
+          fi
+          # --force is required by git when a clean worktree contains initialized submodules.
+          if git -C "$conf" worktree remove --force "$wt"; then
+            if [ -n "$branch" ] && [ "$branch" != main ]; then
+              git -C "$conf" branch -d "$branch" >/dev/null 2>&1 || true
+            fi
+            [ "$quiet" = 1 ] || echo "removed $wt''${branch:+ (branch $branch)}"
+          fi
+        }
+        while IFS= read -r line; do
+          case $line in
+            "")
+              maybe_remove
+              wt="" head="" branch="" locked=0 bare=0
+              ;;
+            "worktree "*) wt=''${line#worktree } ;;
+            "HEAD "*) head=''${line#HEAD } ;;
+            "branch refs/heads/"*) branch=''${line#branch refs/heads/} ;;
+            "locked"*) locked=1 ;;
+            "bare") bare=1 ;;
+          esac
+        done < <(git -C "$conf" worktree list --porcelain; echo)
+      }
+
+      case ''${1:-list} in
+        new) shift; cmd_new "$@" ;;
+        list) cmd_list ;;
+        prune) shift; cmd_prune "$@" ;;
+        *) die "usage: nixos-worktree [new <topic> [base]|list|prune [--all] [--dry-run] [--no-fetch] [--quiet]]" ;;
+      esac
+    '';
+  };
+
   cli = pkgs.writeShellApplication {
     name = "nixos-deploy";
     runtimeInputs = with pkgs; [
@@ -93,6 +254,7 @@
       check_units=(${lib.escapeShellArgs cfg.checkUnits})
       post_switch=(${lib.escapeShellArgs cfg.postSwitch})
       live_files=(${lib.escapeShellArgs cfg.liveFiles})
+      min_battery=${lib.escapeShellArg (if cfg.minBatteryPercent == null then "" else toString cfg.minBatteryPercent)}
       alert_command=${lib.escapeShellArg (toString cfg.alertCommand)}
       dither_ask=${lib.optionalString (dither != null) "${dither.package}/bin/dither-ask"}
       require_approvals=${lib.boolToString cfg.requireApprovals}
@@ -257,16 +419,33 @@
 
       # Prints why a switch should wait, or nothing.
       switch_busy() {
-        local supply on_ac=0 battery=0
+        local supply on_ac=0 battery=0 max_cap=-1 cap
         for supply in /sys/class/power_supply/*; do
           [ -r "$supply/type" ] || continue
           case $(cat "$supply/type") in
-            Battery) battery=1 ;;
+            Battery)
+              battery=1
+              cap=$(cat "$supply/capacity" 2>/dev/null || true)
+              if [[ $cap =~ ^[0-9]+$ ]] && [ "$cap" -gt "$max_cap" ]; then
+                max_cap=$cap
+              fi
+              ;;
             Mains | USB) [ "$(cat "$supply/online" 2>/dev/null)" = 1 ] && on_ac=1 ;;
           esac
         done
-        [ "$battery" = 1 ] && [ "$on_ac" = 0 ] && { echo "on battery"; return; }
-        if systemctl is-active --quiet nixos-ci.service nixos-ci-update.service nixos-ci-poll.service 2>/dev/null; then
+        if [ "$battery" = 1 ] && [ "$on_ac" = 0 ]; then
+          if [ -z "$min_battery" ]; then
+            echo "on battery"
+            return
+          elif [ "$max_cap" -lt 0 ]; then
+            echo "on battery (charge unknown)"
+            return
+          elif [ "$max_cap" -lt "$min_battery" ]; then
+            echo "on battery (''${max_cap}% < ''${min_battery}%)"
+            return
+          fi
+        fi
+        if [ -n "$(systemctl list-units --no-legend --plain --state=activating,active nixos-ci.service nixos-ci-update.service nixos-ci-poll.service 2>/dev/null)" ]; then
           echo "nixos-ci is building"
           return
         fi
@@ -601,10 +780,12 @@
       $(tail -n 60 "$2" 2>/dev/null)
 
       If the cause is clear and the fix is small and safe, fix it: work in a fresh worktree of nixos-conf off
-      origin/main (never in ~/nixos-conf, which may hold uncommitted work), build the host
-      (\`nix build --no-link .#nixosConfigurations.$host.config.system.build.toplevel\`), commit and push to main,
-      then run \`nixos-deploy resume\` on $host: it deploys once nixos-ci has built the fix. Don't run
-      \`nixos-deploy apply --force\` yourself.
+      origin/main (\`nixos-worktree new <topic>\`, never in ~/nixos-conf, which may hold uncommitted work), build
+      the hosts you touched (\`nix build --no-link .#nixosConfigurations.$host.config.system.build.toplevel\`),
+      sign the commit (\`git -c gpg.format=ssh -c user.signingkey=$HOME/.ssh/id_ed25519.pub commit -S\`), and push
+      to \`origin HEAD:refs/heads/review/<topic>\` (never straight to main). Follow review with
+      \`dither-ask review status <topic> --repo nixos-conf\`; once approved and merged, \`nixos-deploy resume\` on
+      $host deploys the fix once nixos-ci has built it. Don't run \`nixos-deploy apply --force\` yourself.
 
       If it isn't clear, or the fix is risky, change nothing: leave deploys paused, and end with what broke, the
       evidence, and the options, for the user to review.
@@ -650,6 +831,13 @@
           return 0
         fi
         if [ "$force" != 1 ]; then
+          if [ "$on_ci_host" = true ]; then
+            # When woken by nixos-ci's main-ready stamp, give the oneshot a few seconds to finish exiting.
+            for _ in 1 2 3 4 5; do
+              [ -n "$(systemctl list-units --no-legend --plain --state=activating,active nixos-ci.service nixos-ci-update.service nixos-ci-poll.service 2>/dev/null)" ] || break
+              sleep 1
+            done
+          fi
           reason=$(switch_busy || true)
           if [ -n "$reason" ]; then
             wait_for "waiting to deploy ''${candidate:0:12}: $reason"
@@ -676,10 +864,10 @@
             fi
           fi
         fi
-        # The tree follows when it can; it doesn't have to.
+        # Keep origin/main fresh in ~/nixos-conf (used by nixos-worktree prune) and fast-forward when on main.
+        git -C "$conf" fetch --quiet origin main >/dev/null 2>&1 || true
         if [ "$(git -C "$conf" symbolic-ref --short HEAD 2>/dev/null)" = main ]; then
-          git -C "$conf" fetch --quiet origin main >/dev/null 2>&1 &&
-            git -C "$conf" merge --ff-only --quiet "$candidate" >/dev/null 2>&1 || true
+          git -C "$conf" merge --ff-only --quiet "$candidate" >/dev/null 2>&1 || true
         fi
         if [ -z "$problem" ]; then
           problem=$(health "$candidate_path" "$failed_before" "$active_before" 2>&1 | tee -a "$log" || true)
@@ -687,6 +875,7 @@
         if [ -z "$problem" ]; then
           rm -f "''${state:?}/tries/$candidate"
           record "deployed ''${candidate:0:12}"
+          ${lib.getExe worktreeCli} prune --no-fetch --quiet || true
           notify-send --app-name "nixos-deploy" "System updated" "$host runs ''${candidate:0:12} of nixos-conf now" 2>/dev/null || true
           return 0
         fi
@@ -810,6 +999,15 @@ in {
         local build's changes to them don't hold a deploy.
       '';
     };
+    minBatteryPercent = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.between 0 100);
+      default = 40;
+      description = ''
+        Minimum battery charge (%) required to switch on battery power, or null to require AC power.
+        Because nixos-deploy switches to a prebuilt closure from the binary cache (no local compilation),
+        switching on a healthy battery is cheap while low-battery switches still wait for AC.
+      '';
+    };
     alertCommand = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -842,9 +1040,29 @@ in {
   };
 
   config = {
-    environment.systemPackages = [cli];
+    environment.systemPackages = [cli worktreeCli];
     # rebuild (core.rebuild) records local builds here.
     systemd.tmpfiles.rules = ["d /var/lib/nixos-deploy/local-builds 0755 root root -"];
+
+    # On laptops, wake nixos-deploy immediately when AC connects if an update was waiting (e.g. low battery).
+    systemd.services.nixos-deploy-ac-wake = {
+      description = "Wake nixos-deploy when AC power connects while an update is waiting";
+      unitConfig.ConditionPathExists = "/home/${user}/.local/state/nixos-deploy/waiting";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = pkgs.writeShellScript "nixos-deploy-ac-wake" ''
+          uid=$(${pkgs.coreutils}/bin/id -u ${user} 2>/dev/null) || exit 0
+          [ -S "/run/user/$uid/systemd/private" ] || exit 0
+          exec ${pkgs.util-linux}/bin/runuser -u ${user} -- \
+            ${pkgs.coreutils}/bin/env "XDG_RUNTIME_DIR=/run/user/$uid" \
+            ${pkgs.systemd}/bin/systemctl --user start --no-block nixos-deploy.service
+        '';
+      };
+    };
+
+    services.udev.extraRules = ''
+      ACTION=="change", SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="1", RUN+="${pkgs.systemd}/bin/systemctl --no-block start nixos-deploy-ac-wake.service"
+    '';
 
     systemd.user.services = {
       nixos-deploy = {
@@ -884,12 +1102,22 @@ in {
       };
     };
 
+    systemd.user.paths.nixos-deploy = lib.mkIf onCiHost {
+      description = "Trigger nixos-deploy on the CI host once nixos-ci finishes building main";
+      unitConfig.ConditionUser = user;
+      wantedBy = ["paths.target"];
+      pathConfig = {
+        PathChanged = "/var/lib/nixos-ci/main-ready";
+        Unit = "nixos-deploy.service";
+      };
+    };
+
     systemd.user.timers.nixos-deploy = {
       unitConfig.ConditionUser = user;
       wantedBy = ["timers.target"];
       timerConfig = {
-        OnBootSec = "10min";
-        OnUnitActiveSec = "15min";
+        OnBootSec = "2min";
+        OnUnitActiveSec = "5min";
       };
     };
   };

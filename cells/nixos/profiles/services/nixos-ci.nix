@@ -147,18 +147,32 @@
             failed=1
           fi
         done
+        chmod 0644 "$result"
         if [ "$rootdir" = update ]; then
           if [ "$failed" = 0 ]; then
             cp flake.lock "$state/update.flake.lock"
             echo "lock    nixos-ci lock" >>"$result"
           fi
         else
-          chmod 0644 "$result"
-          cp "$result" "$state/results/$rev"
+          cp "$result" "$state/results/$rev.tmp"
+          mv -f "$state/results/$rev.tmp" "$state/results/$rev"
         fi
-        [ -z "$status" ] || cp "$result" "$status"
+        if [ -n "$status" ]; then
+          cp "$result" "$status.tmp"
+          mv -f "$status.tmp" "$status"
+        fi
         rm -f "''${result:?}"
         return "$failed"
+      }
+
+      # Written atomically at the end of a run that built main, so functor's
+      # nixos-deploy.path wakes once nixos-ci is done (never mid-poll).
+      signal_main_ready() {
+        local tmp
+        tmp=$(mktemp "$state/main-ready.XXXXXX")
+        chmod 0644 "$tmp"
+        printf '%s %s\n' "$1" "$(date -Is)" >"$tmp"
+        mv -f "$tmp" "$state/main-ready"
       }
 
       main_rev() { git ls-remote "$url" refs/heads/main | cut -f1; }
@@ -170,14 +184,19 @@
         main)
           rev=$(main_rev)
           touch "$state/tried/$rev"
-          build checkout-main "$rev" main 3 "$state/main.status"
+          rc=0
+          build checkout-main "$rev" main 3 "$state/main.status" || rc=$?
+          signal_main_ready "$rev"
+          exit "$rc"
           ;;
         poll)
           # Each head once, unless it failed: tries are counted in tried/<rev> before
           # building, so a commit that fails (or kills the build) is tried at most 3
           # times, 30 minutes apart; `nixos-ci run` always builds main. main goes first.
+          # Re-check if anything built during the pass (up to 3 passes) so a merge or
+          # push that landed mid-build isn't left waiting for the next 5-minute timer.
           failed=0
-          heads=$(git ls-remote --heads "$url" | awk '$2 == "refs/heads/main" {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}')
+          main_built=
           # True if head $1 should be built now.
           due() {
             local tries
@@ -189,24 +208,33 @@
             [ "$tries" -lt 3 ] && [ -n "$(find "$state/tried/$1" -mmin +30)" ]
           }
           tried() { echo $(($(cat "$state/tried/$1" 2>/dev/null || echo 0) + 1)) >"$state/tried/$1"; }
-          while read -r rev ref; do
-            if [ -z "$rev" ] || ! due "$rev"; then continue; fi
-            if [ "$ref" = refs/heads/main ]; then
-              tried "$rev"
-              build checkout-main "$rev" main 3 "$state/main.status" || failed=1
-            else
-              repo=$state/checkout-branch
-              [ -d "$repo/.git" ] || git clone --quiet "$url" "$repo"
-              git -C "$repo" fetch --quiet origin "$rev"
-              # Branches nobody has pushed to for two weeks stay unbuilt.
-              [ $(($(date +%s) - $(git -C "$repo" log -1 --format=%ct "$rev"))) -lt $((14 * 86400)) ] || continue
-              tried "$rev"
-              echo "branch ''${ref#refs/heads/}"
-              build checkout-branch "$rev" branch 2 || failed=1
-            fi
-          done <<<"$heads"
+          for _ in 1 2 3; do
+            built_any=0
+            heads=$(git ls-remote --heads "$url" | awk '$2 == "refs/heads/main" {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}')
+            while read -r rev ref; do
+              if [ -z "$rev" ] || ! due "$rev"; then continue; fi
+              if [ "$ref" = refs/heads/main ]; then
+                built_any=1
+                tried "$rev"
+                build checkout-main "$rev" main 3 "$state/main.status" || failed=1
+                main_built=$rev
+              else
+                repo=$state/checkout-branch
+                [ -d "$repo/.git" ] || git clone --quiet "$url" "$repo"
+                git -C "$repo" fetch --quiet origin "$rev"
+                # Branches nobody has pushed to for two weeks stay unbuilt.
+                [ $(($(date +%s) - $(git -C "$repo" log -1 --format=%ct "$rev"))) -lt $((14 * 86400)) ] || continue
+                built_any=1
+                tried "$rev"
+                echo "branch ''${ref#refs/heads/}"
+                build checkout-branch "$rev" branch 2 || failed=1
+              fi
+            done <<<"$heads"
+            [ "$built_any" = 1 ] || break
+          done
           # Commits tried a month ago won't come back.
           find "$state/tried" "$state/results" -type f -mtime +30 -delete
+          [ -z "$main_built" ] || signal_main_ready "$main_built"
           exit "$failed"
           ;;
       esac

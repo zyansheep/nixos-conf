@@ -130,6 +130,37 @@ in {
           RestartSec = 60;
         };
       };
+
+      # Wake nixos-ci-poll right after dither-review updates main (on merge) or fetches a new/updated
+      # review/* branch, instead of waiting up to 5 minutes for nixos-ci-poll.timer. Runs as zyansheep
+      # (in wheel, permitted by nixos-ci's polkit rule).
+      systemd.user.services.dither-review-trigger-ci = {
+        description = "Trigger nixos-ci-poll when dither-review updates nixos-conf refs";
+        unitConfig = {
+          ConditionUser = user;
+          ConditionPathExists = "/var/lib/nixos-ci";
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${pkgs.systemd}/bin/systemctl start --no-block nixos-ci-poll.service";
+        };
+      };
+
+      systemd.user.paths.dither-review-trigger-ci = {
+        description = "Watch dither-review's nixos-conf mirror to trigger nixos-ci promptly";
+        unitConfig = {
+          ConditionUser = user;
+          ConditionPathExists = "/var/lib/nixos-ci";
+        };
+        wantedBy = ["paths.target"];
+        pathConfig = {
+          PathChanged = [
+            "${home}/.local/share/dither-review/repos/nixos-conf.git/refs/heads/main"
+            "${home}/.local/share/dither-review/repos/nixos-conf.git/refs/heads/review"
+          ];
+          Unit = "dither-review-trigger-ci.service";
+        };
+      };
     })
 
     (lib.mkIf cfg.deskSigner.enable {
