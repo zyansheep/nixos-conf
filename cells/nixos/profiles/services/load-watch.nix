@@ -1,6 +1,7 @@
 # load-watch: lightweight host pressure watchdog that alerts dither-chat when this machine is
-# actually struggling (swap thrashing, I/O stalls, runaway CPU contention, or high temps) rather
-# than firing on healthy parallel builds or ZFS ARC cache usage.
+# actually struggling (swap thrashing, I/O stalls, runaway CPU contention, high temps, journal
+# log floods, or stale greetd glibc after a NixOS switch) rather than firing on healthy parallel
+# builds or ZFS ARC cache usage.
 #
 # - Reads /proc and /sys directly every 20s (zero subprocesses in steady state).
 # - ZFS-aware: counts reclaimable ARC (size - c_min) toward effective available memory.
@@ -29,6 +30,7 @@ _: {
     runtimeInputs = [
       pkgs.python3
       pkgs.libnotify
+      pkgs.systemd
     ];
     text = ''
       exec ${pkgs.python3}/bin/python3 ${./load-watch.py} "$@"

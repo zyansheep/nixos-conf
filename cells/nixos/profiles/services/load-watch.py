@@ -8,9 +8,12 @@ dither-chat approvals API (`POST /api/approvals`, kind="alert") using the host's
 from __future__ import annotations
 
 import argparse
+import collections
 import dataclasses
+import glob
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -25,7 +28,8 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 NPROC = os.cpu_count() or 1
 HOST = socket.gethostname()
 SEVERITY_RANK = {"ok": 0, "normal": 1, "high": 2}
-CAUSE_PRIORITY = {"memory": 0, "io": 1, "thermal": 2, "cpu": 3}
+CAUSE_PRIORITY = {"memory": 0, "io": 1, "thermal": 2, "cpu": 3, "logs": 4}
+GLIBC_STORE_RE = re.compile(rb"/nix/store/[a-z0-9]{32}-glibc-[0-9][^:\x00/\"' ]*")
 
 
 @dataclasses.dataclass
@@ -106,6 +110,7 @@ class Sample:
     gpu_temp_c: float | None
     fans: list[tuple[str, int]]
     swap_is_zram_only: bool = False
+    journal_mb_min: float = 0.0
 
     @property
     def mem_used_b(self) -> int:
@@ -183,6 +188,9 @@ class Config:
     cpu_temp_crit: float = 95.0
     nvme_temp_warn: float = 70.0
     nvme_temp_crit: float = 78.0
+    journal_window_s: int = 300
+    journal_warn_mb_min: float = 6.0
+    journal_crit_mb_min: float = 15.0
 
 
 def read_text(path: str | Path) -> str | None:
@@ -318,6 +326,215 @@ def read_swap_is_zram_only() -> bool:
         if parts:
             devices.append(parts[0])
     return bool(devices) and all(d.startswith("/dev/zram") for d in devices)
+
+
+def scan_journal_inodes() -> dict[tuple[int, int], int]:
+    """Return {(st_dev, st_ino): st_size} for all readable systemd journal files."""
+    out: dict[tuple[int, int], int] = {}
+    for pattern in ("/var/log/journal/*/*.journal", "/run/log/journal/*/*.journal"):
+        for path in glob.glob(pattern):
+            try:
+                st = os.stat(path)
+                out[(st.st_dev, st.st_ino)] = st.st_size
+            except OSError:
+                pass
+    return out
+
+
+class JournalRateTracker:
+    """Tracks journal byte growth (MiB/min) over a sliding window without subprocesses.
+
+    Keying by (st_dev, st_ino) handles journal rotation renames cleanly (same inode -> 0 extra
+    bytes) and dividing by at least `window_s` avoids false spikes from single 8 MiB file
+    preallocations right after startup.
+    """
+
+    def __init__(self, window_s: int = 300) -> None:
+        self.window_s = max(60, window_s)
+        self._prev: dict[tuple[int, int], int] | None = None
+        self._deltas: collections.deque[tuple[float, int]] = collections.deque()
+
+    def update(self, ts: float, inodes: dict[tuple[int, int], int]) -> float:
+        if self._prev is None:
+            self._prev = dict(inodes)
+            return 0.0
+        delta_b = 0
+        for key, size in inodes.items():
+            prev_size = self._prev.get(key, 0)
+            if size > prev_size:
+                delta_b += size - prev_size
+        self._prev = dict(inodes)
+        self._deltas.append((ts, delta_b))
+        cutoff = ts - self.window_s
+        while self._deltas and self._deltas[0][0] < cutoff:
+            self._deltas.popleft()
+        total_b = sum(b for _, b in self._deltas)
+        span_s = max(float(self.window_s), ts - self._deltas[0][0]) if self._deltas else float(self.window_s)
+        return (total_b / (1024 * 1024)) / (span_s / 60.0)
+
+
+def top_journal_spammers(since: str = "5 minutes ago", limit: int = 4000) -> list[tuple[str, int, float]]:
+    """Query journalctl only when a log flood is detected to identify the top spamming units."""
+    try:
+        res = subprocess.run(
+            [
+                "journalctl",
+                "--since",
+                since,
+                "-n",
+                str(limit),
+                "--output=json",
+                "--output-fields=_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,SYSLOG_IDENTIFIER",
+                "--no-pager",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    counts: collections.Counter[str] = collections.Counter()
+    total = 0
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        unit = obj.get("_SYSTEMD_UNIT") or ""
+        user_unit = obj.get("_SYSTEMD_USER_UNIT") or ""
+        ident = obj.get("SYSLOG_IDENTIFIER") or ""
+        if unit.startswith("user@") and user_unit:
+            name = user_unit
+        else:
+            name = unit or user_unit or ident or "unknown"
+        counts[name] += 1
+        total += 1
+    if not total:
+        return []
+    return [(name, cnt, 100.0 * cnt / total) for name, cnt in counts.most_common(5)]
+
+
+@dataclasses.dataclass
+class StaleGreetd:
+    running_bin: str
+    unit_bin: str
+    running_glibc: str
+    unit_glibc: str
+    greeter_only: bool
+
+    @property
+    def key(self) -> str:
+        return f"{self.running_bin}->{self.unit_bin}"
+
+
+def _parse_unit_execstart(unit_text: str) -> str | None:
+    for line in unit_text.splitlines():
+        s = line.strip()
+        if not s.startswith("ExecStart="):
+            continue
+        rhs = s.split("=", 1)[1].strip()
+        if not rhs:
+            continue
+        tok = rhs.split()[0].lstrip("-@+!:")
+        if tok:
+            return tok
+    return None
+
+
+def _extract_glibc_label(bin_path: str) -> str | None:
+    try:
+        data = Path(bin_path).read_bytes()
+    except OSError:
+        return None
+    matches = sorted({m.decode("ascii", errors="ignore") for m in GLIBC_STORE_RE.findall(data)})
+    if not matches:
+        return None
+    # Strip /nix/store/<32-char hash>- prefix for readable output (e.g. glibc-2.44-57).
+    return ",".join(m.rsplit("/", 1)[-1].split("-", 1)[-1] for m in matches)
+
+
+def _find_running_greetd_bin() -> str | None:
+    fallback: str | None = None
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in entries:
+        if not name.isdigit():
+            continue
+        comm = (read_text(f"/proc/{name}/comm") or "").strip()
+        if comm != "greetd":
+            continue
+        try:
+            parts = [p.decode("utf-8", errors="replace") for p in Path(f"/proc/{name}/cmdline").read_bytes().split(b"\x00") if p]
+        except OSError:
+            continue
+        if not parts:
+            continue
+        if "--session-worker" not in parts:
+            return parts[0]
+        if fallback is None:
+            fallback = parts[0]
+    return fallback
+
+
+def _parse_seat_greeter_only(loginctl_output: str) -> bool:
+    """Return True when seat0 has a greeter session and no active graphical user session."""
+    saw_greeter = False
+    for line in loginctl_output.splitlines():
+        cols = line.split()
+        # Columns: SESSION UID USER SEAT LEADER CLASS [TTY ...]
+        if len(cols) < 6:
+            continue
+        seat, cls = cols[3], cols[5]
+        if seat.startswith("seat"):
+            if cls == "greeter":
+                saw_greeter = True
+            elif cls in ("user", "user-early", "user-incomplete"):
+                return False
+    return saw_greeter
+
+
+def seat0_is_greeter_only() -> bool:
+    try:
+        res = subprocess.run(
+            ["loginctl", "list-sessions", "--no-legend", "--no-pager"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return _parse_seat_greeter_only(res.stdout)
+
+
+def check_stale_greetd() -> StaleGreetd | None:
+    """Detect when running greetd lags /etc/systemd/system/greetd.service across a glibc bump."""
+    unit_text = read_text("/etc/systemd/system/greetd.service")
+    if not unit_text:
+        return None
+    unit_bin = _parse_unit_execstart(unit_text)
+    if not unit_bin:
+        return None
+    running_bin = _find_running_greetd_bin()
+    if not running_bin or running_bin == unit_bin:
+        return None
+    running_glibc = _extract_glibc_label(running_bin)
+    unit_glibc = _extract_glibc_label(unit_bin)
+    if not running_glibc or not unit_glibc or running_glibc == unit_glibc:
+        return None
+    return StaleGreetd(
+        running_bin=running_bin,
+        unit_bin=unit_bin,
+        running_glibc=running_glibc,
+        unit_glibc=unit_glibc,
+        greeter_only=seat0_is_greeter_only(),
+    )
 
 
 def read_hwmon() -> tuple[float | None, float | None, float | None, list[tuple[str, int]]]:
@@ -742,6 +959,18 @@ def evaluate(sample: Sample, cfg: Config, nproc: int = NPROC) -> list[Finding]:
     if therm_sev:
         findings.append(Finding("thermal", therm_sev, ", ".join(therm_reasons)))
 
+    # 5. Journald log flood
+    log_sev: str | None = None
+    if sample.journal_mb_min >= cfg.journal_crit_mb_min:
+        log_sev = "high"
+    elif sample.journal_mb_min >= cfg.journal_warn_mb_min:
+        log_sev = "normal"
+    if log_sev:
+        gib_day = sample.journal_mb_min * 1440.0 / 1024.0
+        findings.append(
+            Finding("logs", log_sev, f"journal growing {sample.journal_mb_min:.1f} MiB/min (~{gib_day:.0f} GiB/day)")
+        )
+
     findings.sort(key=lambda f: (-SEVERITY_RANK[f.severity], CAUSE_PRIORITY.get(f.cause, 99)))
     return findings
 
@@ -773,11 +1002,18 @@ def group_processes(procs: list[ProcInfo]) -> list[dict[str, Any]]:
     return list(groups.values())
 
 
-def pick_culprit(findings: list[Finding], procs: list[ProcInfo]) -> tuple[str, str]:
+def pick_culprit(
+    findings: list[Finding],
+    procs: list[ProcInfo],
+    journal_spammers: list[tuple[str, int, float]] | None = None,
+) -> tuple[str, str]:
     """Return (group_name, short_label) for the most relevant culprit."""
+    primary = findings[0].cause if findings else "memory"
+    if primary == "logs" and journal_spammers:
+        name, _, pct = journal_spammers[0]
+        return (name, f"{name} ({pct:.0f}% of recent lines)")
     if not procs:
         return ("unknown", "unknown")
-    primary = findings[0].cause if findings else "memory"
     groups = group_processes(procs)
     if primary in ("cpu", "thermal"):
         groups.sort(key=lambda g: g["cpu"], reverse=True)
@@ -800,7 +1036,12 @@ def pick_culprit(findings: list[Finding], procs: list[ProcInfo]) -> tuple[str, s
     return (top["comm"], f"{top['comm']} ({fmt_gib(top['rss'])})")
 
 
-def format_snapshot(sample: Sample, procs: list[ProcInfo], primary_cause: str = "memory") -> str:
+def format_snapshot(
+    sample: Sample,
+    procs: list[ProcInfo],
+    primary_cause: str = "memory",
+    journal_spammers: list[tuple[str, int, float]] | None = None,
+) -> str:
     lines: list[str] = []
     lines.append("Host snapshot:")
     lines.append(
@@ -849,6 +1090,15 @@ def format_snapshot(sample: Sample, procs: list[ProcInfo], primary_cause: str = 
         temp_parts.append(f"GPU {sample.gpu_temp_c:.1f}C")
     if temp_parts:
         lines.append("  Temp: " + " | ".join(temp_parts))
+    if sample.journal_mb_min >= 1.0:
+        gib_day = sample.journal_mb_min * 1440.0 / 1024.0
+        lines.append(f"  Logs: journal growing {sample.journal_mb_min:.1f} MiB/min (~{gib_day:.1f} GiB/day)")
+
+    if journal_spammers:
+        lines.append("")
+        lines.append("Top journal writers (recent sample):")
+        for name, cnt, pct in journal_spammers[:5]:
+            lines.append(f"  {name:<32} {cnt:>5} lines ({pct:>4.1f}%)")
 
     if not procs:
         return "\n".join(lines)
@@ -915,17 +1165,19 @@ def build_alert_message(
     procs: list[ProcInfo],
     sustained_s: int,
     escalated: bool = False,
+    journal_spammers: list[tuple[str, int, float]] | None = None,
 ) -> tuple[str, str, str, str]:
     """Return (urgency, title, body, culprit_name)."""
     primary = findings[0]
     urgency = primary.severity
-    culprit_name, culprit_label = pick_culprit(findings, procs)
+    culprit_name, culprit_label = pick_culprit(findings, procs, journal_spammers=journal_spammers)
 
     cause_titles = {
         "memory": "memory/swap pressure",
         "io": "I/O stall",
         "cpu": "CPU saturation",
         "thermal": "high temperature",
+        "logs": "journal log flood",
     }
     cause_label = cause_titles.get(primary.cause, primary.cause)
     if primary.cause == "memory" and (
@@ -943,8 +1195,37 @@ def build_alert_message(
     for f in findings:
         body_lines.append(f"  - {f.cause} [{f.severity}]: {f.summary}")
     body_lines.append("")
-    body_lines.append(format_snapshot(sample, procs, primary_cause=primary.cause))
+    body_lines.append(
+        format_snapshot(
+            sample,
+            procs,
+            primary_cause=primary.cause,
+            journal_spammers=journal_spammers,
+        )
+    )
     return urgency, title, "\n".join(body_lines), culprit_name
+
+
+def build_stale_greetd_alert(stale: StaleGreetd) -> tuple[str, str, str]:
+    """Return (urgency, title, body) for a one-shot stale-greetd glibc warning."""
+    urgency = "normal"
+    title = f"{HOST}: stale greetd ({stale.running_glibc} vs {stale.unit_glibc}) — PAM risk"
+    if stale.greeter_only:
+        action = "Only a greeter session is on seat0 — safe to fix now:\n  sudo systemctl restart greetd"
+    else:
+        action = (
+            "An active graphical session is on seat0 (restarting greetd would end it) — "
+            "restart greetd when idle or reboot to keep PAM working."
+        )
+    body = (
+        f"greetd is still running an older glibc build than /etc/systemd/system/greetd.service "
+        f"(NixOS does not restart display managers on switch). PAM dlopen calls can fail in a tight loop "
+        f"and flood the journal.\n\n"
+        f"  Running: {stale.running_bin} ({stale.running_glibc})\n"
+        f"  Unit:    {stale.unit_bin} ({stale.unit_glibc})\n\n"
+        f"{action}"
+    )
+    return urgency, title, body
 
 
 def post_dither_alert(cfg: Config, title: str, body: str, urgency: str) -> bool:
@@ -1069,25 +1350,50 @@ def should_send_alert(
     return False, False
 
 
+def _maybe_notify_stale_greetd(cfg: Config, state: dict[str, Any]) -> None:
+    stale = check_stale_greetd()
+    if stale is None:
+        if state.pop("stale_greetd_key", None) is not None:
+            save_state(cfg.state_file, state)
+        return
+    if state.get("stale_greetd_key") == stale.key:
+        return
+    urgency, title, body = build_stale_greetd_alert(stale)
+    print(f"load-watch: alerting [{urgency}] {title}", file=sys.stderr, flush=True)
+    if post_dither_alert(cfg, title, body, urgency):
+        state["stale_greetd_key"] = stale.key
+        save_state(cfg.state_file, state)
+
+
 def run_daemon(cfg: Config) -> int:
     state = load_state(cfg.state_file)
     bad_streak = 0
     clear_streak = 0
     active_incident = bool(state.get("active_incident", False))
+    journal_tracker = JournalRateTracker(window_s=cfg.journal_window_s)
+    greetd_check_ticks = 0
 
     _, prev_counters = take_sample(None)
+    journal_tracker.update(prev_counters.ts, scan_journal_inodes())
     print(
         f"load-watch: started on {HOST} (interval={cfg.interval}s, sustained={cfg.sustained},"
         f" cooldown={cfg.cooldown}s, url={cfg.url})",
         file=sys.stderr,
         flush=True,
     )
+    _maybe_notify_stale_greetd(cfg, state)
 
     while True:
         time.sleep(cfg.interval)
         sample, cur_counters = take_sample(prev_counters)
+        sample.journal_mb_min = journal_tracker.update(cur_counters.ts, scan_journal_inodes())
         dt = max(1.0, cur_counters.ts - prev_counters.ts)
         findings = evaluate(sample, cfg)
+
+        greetd_check_ticks += 1
+        if greetd_check_ticks >= max(1, 300 // max(1, cfg.interval)):
+            greetd_check_ticks = 0
+            _maybe_notify_stale_greetd(cfg, state)
 
         if findings:
             bad_streak += 1
@@ -1095,7 +1401,9 @@ def run_daemon(cfg: Config) -> int:
             if bad_streak >= cfg.sustained:
                 procs = collect_processes(prev_counters.pid_ticks, dt, prev_counters.pid_majflt)
                 primary = findings[0]
-                culprit_name, _ = pick_culprit(findings, procs)
+                has_log_finding = any(f.cause == "logs" for f in findings)
+                spammers = top_journal_spammers() if has_log_finding else None
+                culprit_name, _ = pick_culprit(findings, procs, journal_spammers=spammers)
                 now_wall = time.time()
                 send, escalated = should_send_alert(
                     state, now_wall, primary.severity, primary.cause, culprit_name, cfg.cooldown
@@ -1103,7 +1411,12 @@ def run_daemon(cfg: Config) -> int:
                 if send:
                     sustained_s = bad_streak * cfg.interval
                     urgency, title, body, culprit_name = build_alert_message(
-                        findings, sample, procs, sustained_s, escalated=escalated
+                        findings,
+                        sample,
+                        procs,
+                        sustained_s,
+                        escalated=escalated,
+                        journal_spammers=spammers,
                     )
                     print(f"load-watch: alerting [{urgency}] {title}", file=sys.stderr, flush=True)
                     post_dither_alert(cfg, title, body, urgency)
@@ -1140,7 +1453,10 @@ def run_daemon(cfg: Config) -> int:
                         post_dither_alert(cfg, title, body, "low")
                     active_incident = False
                     clear_streak = 0
+                    stale_key = state.get("stale_greetd_key")
                     state = {"active_incident": False, "last_recovered_ts": now_wall}
+                    if stale_key:
+                        state["stale_greetd_key"] = stale_key
                     save_state(cfg.state_file, state)
 
         prev_counters = cur_counters
@@ -1153,12 +1469,14 @@ def cmd_status(cfg: Config, as_json: bool = False) -> int:
     dt = max(0.5, c2.ts - c1.ts)
     findings = evaluate(sample, cfg)
     procs = collect_processes(c1.pid_ticks, dt, c1.pid_majflt)
+    stale_greetd = check_stale_greetd()
     if as_json:
         print(
             json.dumps(
                 {
                     "host": HOST,
                     "findings": [dataclasses.asdict(f) for f in findings],
+                    "stale_greetd": dataclasses.asdict(stale_greetd) if stale_greetd else None,
                     "load": [sample.load1, sample.load5, sample.load15],
                     "d_state": sample.d_state,
                     "mem_used_gib": round(sample.mem_used_b / 1024**3, 2),
@@ -1176,10 +1494,15 @@ def cmd_status(cfg: Config, as_json: bool = False) -> int:
             )
         )
         return 0
-    if findings:
+    if findings or stale_greetd:
         print("Status: ALERTING")
         for f in findings:
             print(f"  - {f.cause} [{f.severity}]: {f.summary}")
+        if stale_greetd:
+            note = "greeter-only on seat0, safe to restart" if stale_greetd.greeter_only else "active seat0 session"
+            print(
+                f"  - greetd [normal]: running {stale_greetd.running_glibc} vs unit {stale_greetd.unit_glibc} ({note})"
+            )
     else:
         print("Status: OK (no thresholds crossed)")
     print()
@@ -1343,6 +1666,50 @@ def run_self_test() -> int:
     assert should_send_alert(st, 1060.0, "high", "memory", "lean", 900) == (True, True)
     assert should_send_alert(st, 1200.0, "normal", "memory", "chromium", 900) == (True, False)
     assert should_send_alert(st, 1950.0, "normal", "memory", "lean", 900) == (True, False)
+
+    # 7. Journal flood tracking: single 8 MiB chunk & rotation rename don't spike; 30 MiB/min flood fires high
+    jt = JournalRateTracker(window_s=300)
+    assert jt.update(1000.0, {(1, 10): 80 * 1024**2}) == 0.0
+    # Single 8 MiB preallocation in 20s -> 8 MiB / 5 min = 1.6 MiB/min (quiet)
+    rate_chunk = jt.update(1020.0, {(1, 10): 88 * 1024**2})
+    assert abs(rate_chunk - 1.6) < 0.01, rate_chunk
+    assert evaluate(make_sample(journal_mb_min=rate_chunk), cfg, nproc=16) == []
+    # Rotation rename keeps inode (1, 10) at 88M and opens a new inode (1, 11) at 8M -> +8M only
+    rate_rot = jt.update(1040.0, {(1, 10): 88 * 1024**2, (1, 11): 8 * 1024**2})
+    assert abs(rate_rot - 3.2) < 0.01, rate_rot
+    # Sustained 30 MiB/min flood (like greetd PAM loop) -> high finding + greetd culprit
+    f_log = evaluate(make_sample(journal_mb_min=30.0), cfg, nproc=16)
+    assert len(f_log) == 1 and f_log[0].cause == "logs" and f_log[0].severity == "high", f_log
+    urg_l, title_l, body_l, culp_l = build_alert_message(
+        f_log,
+        make_sample(journal_mb_min=30.0),
+        fake_procs,
+        60,
+        journal_spammers=[("greetd.service", 3980, 99.5)],
+    )
+    assert urg_l == "high" and culp_l == "greetd.service" and "journal log flood" in title_l
+    assert "greetd.service" in title_l and "Top journal writers" in body_l
+
+    # 8. Stale greetd ExecStart & loginctl seat parsing
+    unit_sample = "[Service]\nExecStart=-/nix/store/abc-greetd-0.10.3/bin/greetd --config /nix/store/cfg\n"
+    assert _parse_unit_execstart(unit_sample) == "/nix/store/abc-greetd-0.10.3/bin/greetd"
+    greeter_only_sessions = (
+        "   1 1000 alice -     1417 manager -    no -\n"
+        "2509 1000 alice -    40110 user    -    no -\n"
+        "2511 1000 alice seat0 5342 greeter tty1 yes 1d ago\n"
+    )
+    assert _parse_seat_greeter_only(greeter_only_sessions) is True
+    active_gui_sessions = greeter_only_sessions + "2512 1000 alice seat0 5400 user tty1 no -\n"
+    assert _parse_seat_greeter_only(active_gui_sessions) is False
+    stale = StaleGreetd(
+        running_bin="/nix/store/old-greetd/bin/greetd",
+        unit_bin="/nix/store/new-greetd/bin/greetd",
+        running_glibc="glibc-2.42-84",
+        unit_glibc="glibc-2.44-57",
+        greeter_only=True,
+    )
+    urg_g, title_g, body_g = build_stale_greetd_alert(stale)
+    assert urg_g == "normal" and "glibc-2.42-84 vs glibc-2.44-57" in title_g and "sudo systemctl restart greetd" in body_g
 
     print("load-watch self-test: all assertions passed")
     return 0
