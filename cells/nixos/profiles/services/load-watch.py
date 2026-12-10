@@ -71,6 +71,7 @@ class RawCounters:
     pswpout: int
     pgmajfault: int
     pid_ticks: dict[int, int]
+    pid_majflt: dict[int, int] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -104,6 +105,7 @@ class Sample:
     nvme_temp_c: float | None
     gpu_temp_c: float | None
     fans: list[tuple[str, int]]
+    swap_is_zram_only: bool = False
 
     @property
     def mem_used_b(self) -> int:
@@ -132,6 +134,7 @@ class ProcInfo:
     cpu_pct: float
     unit: str
     cmdline: str
+    majflt_s: float = 0.0
 
 
 @dataclasses.dataclass
@@ -155,6 +158,7 @@ class Config:
     # Thresholds
     mem_some_warn: float = 15.0
     mem_full_warn: float = 5.0
+    mem_full_warn_high_avail: float = 8.0
     mem_some_crit: float = 30.0
     mem_full_crit: float = 15.0
     swap_io_warn_mbs: float = 10.0
@@ -168,6 +172,9 @@ class Config:
     io_full_crit: float = 25.0
     d_state_warn: int = 6
     d_state_crit: int = 12
+    d_state_crit_uncond: int = 18
+    d_state_io_some_min: float = 15.0
+    d_state_io_full_min: float = 5.0
     cpu_some_warn: float = 50.0
     cpu_some_crit: float = 75.0
     load5_warn_mult: float = 2.0
@@ -300,6 +307,19 @@ def read_zram_compr() -> int | None:
     return total if found else None
 
 
+def read_swap_is_zram_only() -> bool:
+    """Return True when swap is enabled and every active swap device is /dev/zram*."""
+    text = read_text("/proc/swaps")
+    if not text:
+        return False
+    devices: list[str] = []
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if parts:
+            devices.append(parts[0])
+    return bool(devices) and all(d.startswith("/dev/zram") for d in devices)
+
+
 def read_hwmon() -> tuple[float | None, float | None, float | None, list[tuple[str, int]]]:
     cpu_temp: float | None = None
     nvme_temp: float | None = None
@@ -351,14 +371,15 @@ def read_hwmon() -> tuple[float | None, float | None, float | None, list[tuple[s
     return cpu_temp, nvme_temp, gpu_temp, fans
 
 
-def scan_proc_light() -> tuple[int, dict[int, int]]:
-    """Fast /proc scan: returns (d_state_count, {pid: utime+stime})."""
+def scan_proc_light() -> tuple[int, dict[int, int], dict[int, int]]:
+    """Fast /proc scan: returns (d_state_count, {pid: utime+stime}, {pid: majflt})."""
     d_state = 0
     ticks: dict[int, int] = {}
+    majflts: dict[int, int] = {}
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return 0, ticks
+        return 0, ticks, majflts
     for name in entries:
         if not name.isdigit():
             continue
@@ -375,10 +396,11 @@ def scan_proc_light() -> tuple[int, dict[int, int]]:
         if fields[0] == "D":
             d_state += 1
         try:
+            majflts[pid] = int(fields[9])
             ticks[pid] = int(fields[11]) + int(fields[12])
         except ValueError:
             pass
-    return d_state, ticks
+    return d_state, ticks, majflts
 
 
 def short_cgroup_unit(pid: int) -> str:
@@ -409,7 +431,11 @@ def short_cgroup_unit(pid: int) -> str:
     return ""
 
 
-def collect_processes(prev_ticks: dict[int, int] | None, dt: float) -> list[ProcInfo]:
+def collect_processes(
+    prev_ticks: dict[int, int] | None,
+    dt: float,
+    prev_majflt: dict[int, int] | None = None,
+) -> list[ProcInfo]:
     """Full /proc pass used only when rendering a report/alert."""
     procs: list[ProcInfo] = []
     try:
@@ -434,14 +460,20 @@ def collect_processes(prev_ticks: dict[int, int] | None, dt: float) -> list[Proc
             continue
         state = fields[0]
         try:
+            cur_majflt = int(fields[9])
             cur_ticks = int(fields[11]) + int(fields[12])
         except ValueError:
+            cur_majflt = 0
             cur_ticks = 0
 
         cpu_pct = 0.0
         if prev_ticks is not None and pid in prev_ticks and dt > 0:
             delta_ticks = max(0, cur_ticks - prev_ticks[pid])
             cpu_pct = 100.0 * (delta_ticks / CLK_TCK) / dt
+
+        majflt_s = 0.0
+        if prev_majflt is not None and pid in prev_majflt and dt > 0:
+            majflt_s = max(0, cur_majflt - prev_majflt[pid]) / dt
 
         status_raw = read_text(f"/proc/{pid}/status") or ""
         rss_b = swap_b = 0
@@ -477,6 +509,7 @@ def collect_processes(prev_ticks: dict[int, int] | None, dt: float) -> list[Proc
                 cpu_pct=cpu_pct,
                 unit=unit,
                 cmdline=cmdline,
+                majflt_s=majflt_s,
             )
         )
     return procs
@@ -501,7 +534,7 @@ def take_sample(prev: RawCounters | None) -> tuple[Sample, RawCounters]:
     now = time.monotonic()
     cpu = read_cpu_times()
     pswpin, pswpout, pgmajfault = read_vmstat()
-    d_state, pid_ticks = scan_proc_light()
+    d_state, pid_ticks, pid_majflt = scan_proc_light()
 
     dt = (now - prev.ts) if prev else 0.0
     cpu_us = cpu_sy = cpu_wa = cpu_id = 0.0
@@ -534,6 +567,7 @@ def take_sample(prev: RawCounters | None) -> tuple[Sample, RawCounters]:
     arc_size, arc_reclaim = read_zfs_arc()
     eff_avail = min(mem_total, mem_avail + arc_reclaim)
     zram_compr = read_zram_compr()
+    swap_is_zram_only = read_swap_is_zram_only()
 
     psi_cpu = parse_psi("/proc/pressure/cpu")
     psi_mem = parse_psi("/proc/pressure/memory")
@@ -570,6 +604,7 @@ def take_sample(prev: RawCounters | None) -> tuple[Sample, RawCounters]:
         nvme_temp_c=nvme_temp,
         gpu_temp_c=gpu_temp,
         fans=fans,
+        swap_is_zram_only=swap_is_zram_only,
     )
     counters = RawCounters(
         ts=now,
@@ -578,6 +613,7 @@ def take_sample(prev: RawCounters | None) -> tuple[Sample, RawCounters]:
         pswpout=pswpout,
         pgmajfault=pgmajfault,
         pid_ticks=pid_ticks,
+        pid_majflt=pid_majflt,
     )
     return sample, counters
 
@@ -586,18 +622,33 @@ def evaluate(sample: Sample, cfg: Config, nproc: int = NPROC) -> list[Finding]:
     """Return all triggered findings sorted by severity (high first) then cause priority."""
     findings: list[Finding] = []
 
-    # 1. Memory / swap thrashing (ZFS ARC aware)
+    # 1. Memory / swap thrashing (ZFS ARC & zram aware)
     mem_sev: str | None = None
     mem_reasons: list[str] = []
+    # On zram-only hosts (in-RAM compression, no disk swap), high swap-out or a single cgroup-capped
+    # job churning its own swap quota can push 50-120 MB/s while the host still has plenty of RAM and
+    # low memory PSI. Require host-level pressure before treating swap I/O as critical there.
+    zram_swap_crit = sample.swap_is_zram_only and (
+        (sample.eff_avail_pct < cfg.eff_avail_crit_pct and sample.swap_io_mbs >= cfg.swap_io_crit_mbs)
+        or (sample.eff_avail_pct < cfg.eff_avail_warn_pct and sample.swap_in_mbs >= cfg.swap_io_crit_mbs)
+        or (sample.psi_mem.some_60 >= 10.0 and sample.swap_in_mbs >= cfg.swap_io_crit_mbs)
+    )
+    disk_swap_crit = (not sample.swap_is_zram_only) and sample.swap_io_mbs >= cfg.swap_io_crit_mbs
+
     if sample.psi_mem.full_60 >= cfg.mem_full_crit:
         mem_sev = "high"
         mem_reasons.append(f"PSI full={sample.psi_mem.full_60:.1f}%")
     elif sample.psi_mem.some_60 >= cfg.mem_some_crit:
         mem_sev = "high"
         mem_reasons.append(f"PSI some={sample.psi_mem.some_60:.1f}%")
-    elif sample.swap_io_mbs >= cfg.swap_io_crit_mbs:
+    elif zram_swap_crit or disk_swap_crit:
         mem_sev = "high"
-        mem_reasons.append(f"swap I/O {sample.swap_io_mbs:.1f} MB/s")
+        if sample.swap_is_zram_only:
+            mem_reasons.append(
+                f"zram swap in {sample.swap_in_mbs:.1f} MB/s (total {sample.swap_io_mbs:.1f} MB/s)"
+            )
+        else:
+            mem_reasons.append(f"swap I/O {sample.swap_io_mbs:.1f} MB/s")
     elif sample.swap_used_pct >= cfg.swap_used_crit_pct and sample.eff_avail_pct < cfg.eff_avail_crit_pct:
         mem_sev = "high"
         mem_reasons.append(
@@ -607,10 +658,18 @@ def evaluate(sample: Sample, cfg: Config, nproc: int = NPROC) -> list[Finding]:
         if sample.psi_mem.some_60 >= cfg.mem_some_warn:
             mem_sev = "normal"
             mem_reasons.append(f"PSI some={sample.psi_mem.some_60:.1f}%")
-        if sample.psi_mem.full_60 >= cfg.mem_full_warn:
+        full_warn_thresh = (
+            cfg.mem_full_warn if sample.eff_avail_pct < 25.0 else cfg.mem_full_warn_high_avail
+        )
+        if sample.psi_mem.full_60 >= full_warn_thresh:
             mem_sev = "normal"
             mem_reasons.append(f"PSI full={sample.psi_mem.full_60:.1f}%")
-        if sample.eff_avail_pct < cfg.eff_avail_warn_pct and sample.swap_io_mbs >= cfg.swap_io_warn_mbs:
+        swap_warn_hit = (
+            (sample.swap_in_mbs >= cfg.swap_io_warn_mbs or sample.swap_io_mbs >= cfg.swap_io_crit_mbs)
+            if sample.swap_is_zram_only
+            else (sample.swap_io_mbs >= cfg.swap_io_warn_mbs)
+        )
+        if sample.eff_avail_pct < cfg.eff_avail_warn_pct and swap_warn_hit:
             mem_sev = "normal"
             mem_reasons.append(
                 f"eff avail {sample.eff_avail_pct:.0f}% & swap I/O {sample.swap_io_mbs:.1f} MB/s"
@@ -619,24 +678,30 @@ def evaluate(sample: Sample, cfg: Config, nproc: int = NPROC) -> list[Finding]:
             mem_sev = "normal"
             mem_reasons.append(f"swap {sample.swap_used_pct:.0f}% full")
     if mem_sev:
-        if sample.swap_io_mbs >= 1.0 and not any("swap I/O" in r for r in mem_reasons):
+        if sample.swap_io_mbs >= 1.0 and not any("swap" in r for r in mem_reasons):
             mem_reasons.append(f"swap {sample.swap_io_mbs:.1f} MB/s")
         findings.append(Finding("memory", mem_sev, ", ".join(mem_reasons)))
 
     # 2. I/O stall
     io_sev: str | None = None
     io_reasons: list[str] = []
+    io_psi_elevated = (
+        sample.psi_io.some_60 >= cfg.d_state_io_some_min
+        or sample.psi_io.full_60 >= cfg.d_state_io_full_min
+    )
     if sample.psi_io.full_60 >= cfg.io_full_crit:
         io_sev = "high"
         io_reasons.append(f"PSI full={sample.psi_io.full_60:.1f}% some={sample.psi_io.some_60:.1f}%")
-    if sample.d_state >= cfg.d_state_crit:
+    if sample.d_state >= cfg.d_state_crit_uncond or (
+        sample.d_state >= cfg.d_state_crit and io_psi_elevated
+    ):
         io_sev = "high"
         io_reasons.append(f"{sample.d_state} procs in D-state")
     if io_sev is None:
         if sample.psi_io.some_60 >= cfg.io_some_warn and sample.psi_io.full_60 >= cfg.io_full_warn:
             io_sev = "normal"
             io_reasons.append(f"PSI full={sample.psi_io.full_60:.1f}% some={sample.psi_io.some_60:.1f}%")
-        if sample.d_state >= cfg.d_state_warn:
+        if sample.d_state >= cfg.d_state_warn and io_psi_elevated:
             io_sev = "normal"
             io_reasons.append(f"{sample.d_state} procs in D-state")
     if io_sev:
@@ -696,12 +761,13 @@ def group_processes(procs: list[ProcInfo]) -> list[dict[str, Any]]:
     for p in procs:
         g = groups.setdefault(
             p.comm,
-            {"comm": p.comm, "count": 0, "rss": 0, "swap": 0, "cpu": 0.0, "d_state": 0},
+            {"comm": p.comm, "count": 0, "rss": 0, "swap": 0, "cpu": 0.0, "d_state": 0, "majflt_s": 0.0},
         )
         g["count"] += 1
         g["rss"] += p.rss_b
         g["swap"] += p.swap_b
         g["cpu"] += p.cpu_pct
+        g["majflt_s"] += p.majflt_s
         if p.state == "D":
             g["d_state"] += 1
     return list(groups.values())
@@ -723,6 +789,12 @@ def pick_culprit(findings: list[Finding], procs: list[ProcInfo]) -> tuple[str, s
             d_groups.sort(key=lambda g: (g["d_state"], g["rss"] + g["swap"]), reverse=True)
             top = d_groups[0]
             return (top["comm"], f"{top['comm']} ({top['d_state']} D, {fmt_gib(top['rss'])})")
+    if primary == "memory":
+        faulting = [g for g in groups if g["majflt_s"] >= 20.0]
+        if faulting:
+            faulting.sort(key=lambda g: (g["majflt_s"], g["rss"] + g["swap"]), reverse=True)
+            top = faulting[0]
+            return (top["comm"], f"{top['comm']} ({top['majflt_s']:.0f} flt/s, {fmt_gib(top['rss'])})")
     groups.sort(key=lambda g: g["rss"] + g["swap"], reverse=True)
     top = groups[0]
     return (top["comm"], f"{top['comm']} ({fmt_gib(top['rss'])})")
@@ -750,7 +822,11 @@ def format_snapshot(sample: Sample, procs: list[ProcInfo], primary_cause: str = 
         f" | avail {fmt_gib(sample.mem_avail_b)}{arc_note}"
     )
     if sample.swap_total_b > 0:
-        zram_note = f" (zram compr {fmt_gib(sample.zram_compr_b)})" if sample.zram_compr_b is not None else ""
+        if sample.zram_compr_b is not None:
+            kind = "zram-only" if sample.swap_is_zram_only else "zram"
+            zram_note = f" ({kind} compr {fmt_gib(sample.zram_compr_b)})"
+        else:
+            zram_note = ""
         lines.append(
             f"  Swap: {fmt_gib(sample.swap_used_b)}/{fmt_gib(sample.swap_total_b)}{zram_note}"
             f" | in {sample.swap_in_mbs:.1f} MB/s, out {sample.swap_out_mbs:.1f} MB/s"
@@ -791,19 +867,33 @@ def format_snapshot(sample: Sample, procs: list[ProcInfo], primary_cause: str = 
     lines.append(group_hdr)
     for g in groups[:5]:
         d_s = f" | {g['d_state']} D" if g["d_state"] else ""
+        flt_s = f" | {g['majflt_s']:.0f} flt/s" if g["majflt_s"] >= 5.0 else ""
         lines.append(
             f"  {g['comm']:<16} {g['count']:>3}x | {fmt_mib_or_gib(g['rss']):>6} RSS"
-            f" | {fmt_mib_or_gib(g['swap']):>6} swp | {g['cpu']:>5.0f}% CPU{d_s}"
+            f" | {fmt_mib_or_gib(g['swap']):>6} swp | {g['cpu']:>5.0f}% CPU{flt_s}{d_s}"
         )
 
     lines.append("")
     lines.append("Top individual processes:")
     for p in top_procs:
         unit_s = f"[{p.unit}] " if p.unit else ""
+        flt_s = f" {p.majflt_s:.0f}flt/s" if p.majflt_s >= 5.0 else ""
         lines.append(
             f"  PID {p.pid:<7} {fmt_mib_or_gib(p.rss_b):>6} RSS {fmt_mib_or_gib(p.swap_b):>6} swp"
-            f" {p.cpu_pct:>5.0f}% CPU  {unit_s}{p.cmdline}"
+            f" {p.cpu_pct:>5.0f}% CPU{flt_s}  {unit_s}{p.cmdline}"
         )
+
+    faulting_procs = [p for p in procs if p.majflt_s >= 20.0]
+    if faulting_procs:
+        faulting_procs.sort(key=lambda p: p.majflt_s, reverse=True)
+        lines.append("")
+        lines.append("Top major page-faulting processes:")
+        for p in faulting_procs[:5]:
+            unit_s = f"[{p.unit}] " if p.unit else ""
+            lines.append(
+                f"  PID {p.pid:<7} {p.majflt_s:>5.0f} flt/s {fmt_mib_or_gib(p.rss_b):>6} RSS"
+                f" {fmt_mib_or_gib(p.swap_b):>6} swp  {unit_s}{p.cmdline}"
+            )
 
     d_procs = [p for p in procs if p.state == "D"]
     if d_procs:
@@ -838,7 +928,10 @@ def build_alert_message(
         "thermal": "high temperature",
     }
     cause_label = cause_titles.get(primary.cause, primary.cause)
-    if primary.cause == "memory" and (sample.swap_io_mbs >= 10.0 or sample.psi_mem.full_60 >= 5.0):
+    if primary.cause == "memory" and (
+        sample.swap_in_mbs >= 10.0
+        or (not sample.swap_is_zram_only and sample.swap_io_mbs >= 10.0)
+    ):
         cause_label = "swap thrashing"
 
     esc_prefix = "ESCALATED: " if escalated else ""
@@ -884,11 +977,29 @@ def post_dither_alert(cfg: Config, title: str, body: str, urgency: str) -> bool:
                 },
             )
             try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
+                with urllib.request.urlopen(req, timeout=30) as resp:
                     if 200 <= resp.status < 300:
                         return True
                     last_err = f"HTTP {resp.status} from {url}"
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (TimeoutError, socket.timeout) as exc:
+                # A read timeout after connecting means the hub may have already accepted the POST
+                # while flushing SQLite during an I/O stall; do not re-POST duplicates.
+                print(
+                    f"load-watch: timed out waiting for reply from {url} ({exc}); skipping retry to avoid duplicates",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return False
+            except urllib.error.URLError as exc:
+                if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                    print(
+                        f"load-watch: timed out waiting for reply from {url} ({exc}); skipping retry to avoid duplicates",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return False
+                last_err = f"{url}: {exc}"
+            except OSError as exc:
                 last_err = f"{url}: {exc}"
             time.sleep(1.5)
 
@@ -982,7 +1093,7 @@ def run_daemon(cfg: Config) -> int:
             bad_streak += 1
             clear_streak = 0
             if bad_streak >= cfg.sustained:
-                procs = collect_processes(prev_counters.pid_ticks, dt)
+                procs = collect_processes(prev_counters.pid_ticks, dt, prev_counters.pid_majflt)
                 primary = findings[0]
                 culprit_name, _ = pick_culprit(findings, procs)
                 now_wall = time.time()
@@ -1017,7 +1128,7 @@ def run_daemon(cfg: Config) -> int:
                     now_wall = time.time()
                     dur_m = max(1, int((now_wall - float(state.get("incident_start_ts") or now_wall)) // 60))
                     if cfg.notify_recovery:
-                        procs = collect_processes(prev_counters.pid_ticks, dt)
+                        procs = collect_processes(prev_counters.pid_ticks, dt, prev_counters.pid_majflt)
                         title = f"{HOST}: load recovered (after ~{dur_m}m)"
                         body = (
                             f"Previous issue ({state.get('last_cause', 'load')},"
@@ -1041,7 +1152,7 @@ def cmd_status(cfg: Config, as_json: bool = False) -> int:
     sample, c2 = take_sample(c1)
     dt = max(0.5, c2.ts - c1.ts)
     findings = evaluate(sample, cfg)
-    procs = collect_processes(c1.pid_ticks, dt)
+    procs = collect_processes(c1.pid_ticks, dt, c1.pid_majflt)
     if as_json:
         print(
             json.dumps(
@@ -1056,6 +1167,7 @@ def cmd_status(cfg: Config, as_json: bool = False) -> int:
                     "arc_reclaimable_gib": round(sample.arc_reclaimable_b / 1024**3, 2),
                     "swap_used_pct": round(sample.swap_used_pct, 1),
                     "swap_io_mbs": round(sample.swap_io_mbs, 2),
+                    "swap_is_zram_only": sample.swap_is_zram_only,
                     "psi_mem": dataclasses.asdict(sample.psi_mem),
                     "psi_io": dataclasses.asdict(sample.psi_io),
                     "psi_cpu": dataclasses.asdict(sample.psi_cpu),
@@ -1079,7 +1191,7 @@ def cmd_test_alert(cfg: Config, urgency: str) -> int:
     _, c1 = take_sample(None)
     time.sleep(1.0)
     sample, c2 = take_sample(c1)
-    procs = collect_processes(c1.pid_ticks, max(0.5, c2.ts - c1.ts))
+    procs = collect_processes(c1.pid_ticks, max(0.5, c2.ts - c1.ts), c1.pid_majflt)
     title = f"{HOST}: load-watch test alert ({urgency})"
     body = "Manual test alert from load-watch.\n\n" + format_snapshot(sample, procs)
     ok = post_dither_alert(cfg, title, body, urgency)
@@ -1126,6 +1238,7 @@ def run_self_test() -> int:
             nvme_temp_c=40.0,
             gpu_temp_c=43.0,
             fans=[("CPU Fan", 1800)],
+            swap_is_zram_only=True,
         )
         base.update(kw)
         return Sample(**base)
@@ -1136,9 +1249,56 @@ def run_self_test() -> int:
     # 2. Healthy parallel build (load 16, no PSI contention) should NOT fire
     assert evaluate(make_sample(load1=18.0, load5=16.0, psi_cpu=PsiMetric(some_60=12.0)), cfg, nproc=16) == []
 
-    # 3. Warning tier: moderate memory PSI
-    f_warn = evaluate(make_sample(psi_mem=PsiMetric(some_60=18.0, full_60=6.0)), cfg, nproc=16)
+    # 3. Warning tier: moderate memory PSI (when RAM is actually getting tighter)
+    f_warn = evaluate(
+        make_sample(
+            eff_avail_b=9 * 1024**3,
+            psi_mem=PsiMetric(some_60=18.0, full_60=6.0),
+        ),
+        cfg,
+        nproc=16,
+    )
     assert len(f_warn) == 1 and f_warn[0].cause == "memory" and f_warn[0].severity == "normal", f_warn
+
+    # 3b. Single cgroup-capped job churning zram with plenty of host RAM and low PSI must NOT fire
+    cgroup_zram = make_sample(
+        mem_avail_b=8 * 1024**3,
+        arc_reclaimable_b=6 * 1024**3,
+        eff_avail_b=14 * 1024**3,
+        swap_in_mbs=3.0,
+        swap_out_mbs=90.7,
+        psi_mem=PsiMetric(some_10=6.7, some_60=3.0, full_10=6.7, full_60=3.0),
+        swap_is_zram_only=True,
+    )
+    assert evaluate(cgroup_zram, cfg, nproc=16) == [], "single cgroup zram churn must not false-alarm"
+
+    # 3c. Proactive vm.swappiness=100 zram compression must NOT fire
+    swappiness_zram = make_sample(
+        mem_avail_b=14 * 1024**3,
+        arc_reclaimable_b=12 * 1024**3,
+        eff_avail_b=26 * 1024**3,
+        swap_in_mbs=2.5,
+        swap_out_mbs=40.6,
+        psi_mem=PsiMetric(some_60=2.3, full_60=2.3),
+        swap_is_zram_only=True,
+    )
+    assert evaluate(swappiness_zram, cfg, nproc=16) == [], "proactive zram swap-out must not false-alarm"
+
+    # 3d. Disk-backed swap at 35 MB/s STILL fires high
+    disk_swap = make_sample(
+        swap_in_mbs=15.0,
+        swap_out_mbs=20.0,
+        swap_is_zram_only=False,
+    )
+    f_disk = evaluate(disk_swap, cfg, nproc=16)
+    assert len(f_disk) == 1 and f_disk[0].cause == "memory" and f_disk[0].severity == "high", f_disk
+
+    # 3e. Brief D-state cluster without elevated IO PSI must NOT fire; with IO PSI it DOES fire
+    assert evaluate(
+        make_sample(d_state=6, psi_io=PsiMetric(some_60=9.2, full_60=2.0)), cfg, nproc=16
+    ) == [], "low-PSI D-state cluster must not false-alarm"
+    f_io_d = evaluate(make_sample(d_state=9, psi_io=PsiMetric(some_60=21.0, full_60=16.6)), cfg, nproc=16)
+    assert len(f_io_d) == 1 and f_io_d[0].cause == "io" and f_io_d[0].severity == "normal", f_io_d
 
     # 4. Critical tier: today's exact swap thrashing + IO stall
     today = make_sample(
@@ -1168,6 +1328,14 @@ def run_self_test() -> int:
     urg, title, body, culprit = build_alert_message(f_crit, today, fake_procs, 60)
     assert urg == "high" and culprit == "lean" and "swap thrashing" in title and "IsoData6.lean" in body
     assert "D-state" in body and "reclaimable ARC" in body
+
+    # 5b. Active page-faulting culprit beats idle high-RSS process group (e.g. chromium)
+    fault_procs = [
+        ProcInfo(1001, "chromium", "S", 12 * 1024**3, 6 * 1024**3, 5.0, "dither-accounts", "chromium", majflt_s=0.0),
+        ProcInfo(2002, "node", "R", 6 * 1024**3, 1 * 1024**3, 100.0, "run-p2000", "node (vitest)", majflt_s=180.0),
+    ]
+    _, title_flt, body_flt, culprit_flt = build_alert_message(f_crit, today, fault_procs, 60)
+    assert culprit_flt == "node" and "180 flt/s" in title_flt and "Top major page-faulting" in body_flt, title_flt
 
     # 6. Cooldown and escalation logic
     st = {"last_alert_ts": 1000.0, "last_severity": "normal", "last_cause": "memory", "last_culprit": "lean"}

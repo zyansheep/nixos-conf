@@ -103,6 +103,27 @@
     "w /sys/module/zfs/parameters/zfs_arc_max - - - - 8589934592"
   ];
 
+  # Keep atime=off on zpool so reads don't generate extra metadata writes on a busy ZFS pool.
+  systemd.services.zfs-atime-off = {
+    description = "Ensure atime=off on zpool";
+    after = ["zfs.target"];
+    wantedBy = ["multi-user.target"];
+    serviceConfig.Type = "oneshot";
+    script = ''
+      cur=$(/run/booted-system/sw/bin/zfs get -H -o value atime zpool 2>/dev/null || true)
+      if [ "$cur" != "off" ]; then
+        /run/booted-system/sw/bin/zfs set atime=off zpool
+      fi
+    '';
+  };
+
+  # Weekly Nix store garbage collection (keeps two weeks of generations; nixos-ci pins its own roots).
+  nix.gc = {
+    automatic = true;
+    dates = "weekly";
+    options = "--delete-older-than 14d";
+  };
+
   # Hostname
   networking.hostId = "95196fe2";
   networking.firewall.enable = false;
