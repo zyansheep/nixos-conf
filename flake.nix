@@ -112,6 +112,35 @@
             nix-index
             ;
           inherit (import inputs.nixpkgs-zotero {inherit system;}) zotero;
+          # Vesktop 1.7.2 from upstream nixos-unstable while `latest` stays pinned
+          # at 26.11 (1.6.9). Drop once `latest` reaches >= 1.7.2.
+          vesktop =
+            if latestPkgs.lib.versionOlder latestPkgs.vesktop.version "1.7.2"
+            then
+              latestPkgs.vesktop.overrideAttrs (finalAttrs: prevAttrs: {
+                version = "1.7.2";
+                src = latestPkgs.fetchFromGitHub {
+                  owner = "Vencord";
+                  repo = "Vesktop";
+                  rev = "v${finalAttrs.version}";
+                  hash = "sha256-BvUcoCNUj+O5Qs3V2V4hvZJI6RwcxfmwmPFNYNQXX4U=";
+                };
+                pnpmDeps = latestPkgs.fetchPnpmDeps {
+                  inherit (finalAttrs) pname version src patches;
+                  pnpm = latestPkgs.pnpm_12;
+                  fetcherVersion = 5;
+                  hash = "sha256-sPc/crZsQM2CNmCiwnxWKLDNMk/Vnsaao97NrUnwdow=";
+                };
+                buildInputs =
+                  prevAttrs.buildInputs
+                  ++ latestPkgs.lib.optionals latestPkgs.stdenv.hostPlatform.isLinux [
+                    latestPkgs.libx11
+                    latestPkgs.libxrandr
+                    latestPkgs.libxt
+                    latestPkgs.libxtst
+                  ];
+              })
+            else latestPkgs.vesktop;
         };
       };
 
