@@ -296,6 +296,21 @@ in {
   # Enable wayland-by-default for chromium and electron-based apps
   environment.sessionVariables.NIXOS_OZONE_WL = "1";
 
+  i18n.inputMethod.fcitx5.settings = {
+    # Niri owns XKB. Fcitx can only push Wayland layouts to KDE and GNOME.
+    addons.wayland.globalSection."Allow Overriding System XKB Settings" = false;
+
+    # The groups used by Mod+Shift+Space, also on a fresh login without a user profile.
+    inputMethod = let
+      group = index: name: layout: {
+        "Groups/${index}" = { Name = name; "Default Layout" = layout; DefaultIM = "mozc"; };
+        "Groups/${index}/Items/0".Name = "keyboard-${layout}";
+        "Groups/${index}/Items/1".Name = "mozc";
+        GroupOrder.${index} = name;
+      };
+    in lib.recursiveUpdate (group "0" "QWERTY" "us") (group "1" "Dvorak" "us-dvorak");
+  };
+
   # Enable auto-start niri on login using greetd; launches niri via uwsm so
   # spawned apps land in their own systemd scopes (OOM-isolated from the compositor).
   services.greetd = {
