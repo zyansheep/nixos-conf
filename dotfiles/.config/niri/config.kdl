@@ -116,6 +116,9 @@ input {
 
             // Set compose key to caps (from sway config)
             options "compose:caps"
+            // QWERTY at login, Dvorak on Mod+Shift+Space.
+            layout "us,us"
+            variant ",dvorak"
             // For example:
             // layout "us,ru"
             // options "grp:win_space_toggle,compose:ralt,ctrl:nocaps"
@@ -364,6 +367,8 @@ layout {
 
 // Startup applications from sway config
 spawn-at-startup "fcitx5" "-d"  // Input method
+// Fcitx remembers the last group across logins. Start it on Niri's first layout.
+spawn-sh-at-startup "gdbus wait --session --timeout 10 org.fcitx.Fcitx5 && fcitx5-remote -g QWERTY"
 
 // Wallpaper: awww daemon + rotation loop.
 // Cycles through images in ~/Pictures/Backgrounds/Active every 5 minutes.
@@ -667,7 +672,16 @@ binds {
     // Having both at once on the same hotkey will break the switching,
     // since it will switch twice upon pressing the hotkey (once by xkb, once by niri).
     // Mod+Space       { switch-layout "next"; }
-    // Mod+Shift+Space { switch-layout "prev"; }
+    // Keep Fcitx text input in sync with Niri's active layout.
+    Mod+Shift+Space {
+        spawn-sh r#"
+            niri msg action switch-layout next || exit 1
+            case $(niri msg -j keyboard-layouts | jq -r .current_idx) in
+                0) fcitx5-remote -g QWERTY ;;
+                1) fcitx5-remote -g Dvorak ;;
+            esac
+        "#
+    }
 
     Print { screenshot; }  // Rectangle selection screenshot UI
     Ctrl+Print { screenshot-screen; }
