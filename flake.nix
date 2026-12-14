@@ -43,6 +43,7 @@
     # Battery use, time left and power experiments (the collector, panel and
     # experiments that used to live in cells/common/patches/system-monitor).
     drainhound.url = "github:zyansheep/drainhound";
+    drainhound.inputs.nixpkgs.follows = "latest";
 
     # The emoji/kaomoji picker (Mod+;) and its kaomoji editor; the kaomoji
     # themselves stay here (cells/home/profiles/_files/kaomoji.txt).

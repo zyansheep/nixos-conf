@@ -44,7 +44,6 @@
     # Office / Documents
     anki
     calibre
-    libreoffice-qt
     notesnook
     obsidian
     zotero
@@ -57,7 +56,6 @@
     tectonic
     tesseract
     texlab
-    texliveFull
     texstudio
     tinymist
     typst
@@ -70,14 +68,12 @@
     devenv
     duckdb
     gh
-    google-cloud-sdk
     micromamba
     nasm
     nixfmt
     nix-search-cli
     ollama
     pijul
-    qwen-code
     ripgrep-all
     sccache
     serpl
@@ -90,7 +86,6 @@
     gamescope
     protontricks
     r2modman
-    wine
 
     # System / Utilities
     activitywatch
@@ -124,15 +119,10 @@
     wtype
 
     # 3D Printing / CAD
-    cura-appimage
     ipe
 
     # Video
-    davinci-resolve
     losslesscut-bin
-
-    # QGIS
-    qgis
 
     # Sideloading
     sidequest
