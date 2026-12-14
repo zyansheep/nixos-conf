@@ -18,11 +18,11 @@
     "dither-accounts": {
       "flake": false,
       "locked": {
-        "lastModified": 1795213277,
-        "narHash": "sha256-IN9tnBjXvim//FOxjvEb6lAWP67ZWdWqkCU3mN/coNU=",
+        "lastModified": 1797135998,
+        "narHash": "sha256-wR9y3G/O1AbuFEPh9M783UrC7yognxpHKpal8TdUshE=",
         "owner": "libdither",
         "repo": "dither-accounts",
-        "rev": "2f8f0f2772a181921a67641577ada546cbb46537",
+        "rev": "ca949cf3c723b365bd3c3a4f26dc124db5a856af",
         "type": "github"
       },
       "original": {

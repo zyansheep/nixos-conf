@@ -154,6 +154,12 @@
         user = "vnstatd";
         group = "vnstatd";
       } # Wi-Fi usage history (nm-sidebar Traffic graph)
+      {
+        directory = "/var/lib/desk-signer";
+        user = "desk-signer";
+        group = "desk-signer";
+        mode = "0700";
+      } # laptop approver keys and pairing state (desk-signer refuses world-readable dirs)
     ];
     files = ["/etc/machine-id"];
   };
