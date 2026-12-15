@@ -92,6 +92,9 @@
     # randomization and explicit address overrides require this setting.
     AddressRandomization = "network";
   };
+  # A mesh steering request marks the current AP busy, so even a weaker
+  # neighbor can outrank it. Keep normal roaming and failed-connection backoff.
+  networking.wireless.iwd.settings.Blacklist.InitialAccessPointBusyTimeout = 0;
   # Who asks iwd for what: after some resumes iwd sticks in "disconnecting"
   # (2026-11-09, 11-16, 11-23) and its own log only says that it started. The
   # method calls to it (Connect, Disconnect, Scan, Powered), with their
