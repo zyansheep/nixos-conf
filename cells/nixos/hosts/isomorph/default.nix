@@ -9,6 +9,7 @@
     suites.base
 
     ./hardware-configuration.nix
+    ./network-timezone.nix
     ./power-conf.nix
 
     inputs.nixos-hardware.nixosModules.framework-13-7040-amd
@@ -140,6 +141,7 @@
       "/var/lib/systemd/coredump"
       "/var/lib/iwd"
       "/var/lib/NetworkManager"
+      "/var/lib/network-timezone" # last known time zone for offline boots
       # LVFS metadata + pending.db. Without this, every reboot wipes the
       # firmware catalog, so `fwupdmgr update` reports "No updatable devices"
       # unless you `refresh` first in the same boot — and a staged capsule
