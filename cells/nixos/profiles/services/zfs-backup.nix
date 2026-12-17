@@ -1,4 +1,4 @@
-# zfs-backup: nightly, encrypted, off-site backups of ZFS snapshots (zpool/safe/home) using restic.
+# zfs-backup: nightly, encrypted, off-site backups of ZFS snapshots (home and SQLite) using restic.
 #
 # - Backend-agnostic: point ~/.config/zfs-backup/config.env at any restic repository (SFTP, S3, B2, R2, rclone,
 #   or another SSH/Storage Box target) and switch providers anytime without changing NixOS config or CLI commands.
@@ -28,7 +28,7 @@
 #
 # Restore (onto this host or any Linux machine with restic):
 #   zfs-backup restic snapshots
-#   zfs-backup restic restore latest --target /tmp/restore --include /Documents/foo
+#   zfs-backup restic restore latest --tag zfs-home --target /tmp/restore --include /Documents/foo
 #   Without this host: copy `restic-password`, export `RESTIC_REPOSITORY` from `config.env`, and run `restic restore`.
 _: {
   config,
@@ -106,6 +106,7 @@ _: {
     runtimeInputs =
       (with pkgs; [
         coreutils
+        findutils
         gnugrep
         jq
         libnotify
@@ -125,6 +126,7 @@ _: {
       user_excludes=$cfg_dir/excludes
       default_excludes=${defaultExcludes}
       snap_root=''${ZFS_BACKUP_SNAP_ROOT:-/home/.zfs/snapshot}
+      sql_root=''${ZFS_BACKUP_SQLITE_SNAP_ROOT:-/media/sqlite/.zfs/snapshot}
       user_name=''${USER:-${user}}
       host_name=${hostName}
       max_age_hours=48
@@ -187,6 +189,7 @@ _: {
       }
 
       latest_snapshot_dir() {
+        local snap_root=$1
         [ -d "$snap_root" ] || { say "$snap_root does not exist (is ZFS mounted?)"; return 1; }
         local latest=""
         local entry
@@ -340,49 +343,75 @@ _: {
         init_repo_if_needed
       }
 
+      # On rollout, Sanoid may not have run yet. Never excuse a missing
+      # mount, a populated store or a missing snapshot after the first one.
+      sqlite_pending() {
+        local dir=/media/sqlite/$user_name
+        [ "$sql_root" = /media/sqlite/.zfs/snapshot ] && [ -d "$sql_root" ] && [ -d "$dir" ] &&
+          [ -z "$(find "$dir" -mindepth 1 -print -quit)" ] &&
+          [ -z "$(find "$sql_root" -mindepth 1 -name 'autosnap_*' -print -quit)" ]
+      }
+
+      backup_snapshot() {
+        local tag=$1 snap_dir=$2
+        shift 2
+        local -a filters=()
+        if [ "$tag" = zfs-home ]; then
+          render_excludes "$snap_dir" "$excl_file"
+          filters=(--exclude-caches --exclude-file "$excl_file")
+        fi
+        say "backing up $snap_dir as $tag"
+        (
+          cd "$snap_dir"
+          run_restic backup "$@" --host "$host_name" --tag "$tag" \
+            --group-by host,tags --ignore-inode --one-file-system "''${filters[@]}" .
+        )
+      }
+
       cmd_run() {
-        if ! is_configured; then
+        local mode=$1 home_dir sqlite_dir excl_file tag
+        if [ "$mode" = run ] && ! is_configured; then
           say "not configured yet ($cfg_file missing); skipping scheduled run"
           exit 0
         fi
-        load_config
         mkdir -p "$runtime"
         chmod 700 "$runtime"
         exec 9>"$runtime/lock"
         flock -n 9 || { say "another run holds $runtime/lock"; exit 1; }
-
-        local snap_dir excl_file
-        snap_dir=$(latest_snapshot_dir)
+        home_dir=$(latest_snapshot_dir "$snap_root")
         excl_file=$(mktemp "$runtime/excludes.XXXXXX")
         # shellcheck disable=SC2064
         trap "rm -f $(printf '%q' "$excl_file")" EXIT
-        render_excludes "$snap_dir" "$excl_file"
 
-        init_repo_if_needed
-
-        say "backing up $snap_dir to $RESTIC_REPOSITORY"
-        (
-          cd "$snap_dir"
-          run_restic backup \
-            --host "$host_name" \
-            --tag zfs-home \
-            --group-by host,tags \
-            --ignore-inode \
-            --one-file-system \
-            --exclude-caches \
-            --exclude-file "$excl_file" \
-            .
-        )
-
-        run_restic forget \
-          --host "$host_name" \
-          --tag zfs-home \
-          --group-by host,tags \
-          --prune \
-          --keep-daily 14 \
-          --keep-weekly 8 \
-          --keep-monthly 12 \
-          --keep-yearly 2
+        if ! is_configured; then
+          echo "Home snapshot: $home_dir"
+          echo "SQLite snapshot: $(latest_snapshot_dir "$sql_root" || echo none)"
+          render_excludes "$home_dir" "$excl_file"
+          cat "$excl_file"
+          return 0
+        fi
+        load_config
+        local -a flags=()
+        if [ "$mode" = dry-run ]; then
+          flags=(--dry-run)
+        else
+          init_repo_if_needed
+        fi
+        # Keep home protected even if the other dataset is unavailable.
+        backup_snapshot zfs-home "$home_dir" "''${flags[@]}"
+        if sqlite_pending; then
+          say "empty SQLite dataset awaiting its first snapshot"
+        else
+          sqlite_dir="$sql_root/$(basename "$(dirname "$home_dir")")/$user_name"
+          [ -d "$sqlite_dir" ] || { say "missing matching SQLite snapshot: $sqlite_dir"; exit 1; }
+          backup_snapshot zfs-sqlite "$sqlite_dir" "''${flags[@]}"
+        fi
+        if [ "$mode" = dry-run ]; then return 0; fi
+        for tag in zfs-home zfs-sqlite; do
+          run_restic forget --host "$host_name" --tag "$tag" --group-by host,tags \
+            --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --keep-yearly 2
+        done
+        run_restic prune
 
         if [ "$(date +%u)" = "7" ]; then
           run_restic check --read-data-subset=1%
@@ -392,39 +421,9 @@ _: {
         say "done"
       }
 
-      cmd_dry_run() {
-        local snap_dir excl_file
-        snap_dir=$(latest_snapshot_dir)
-        mkdir -p "$runtime"
-        excl_file=$(mktemp "$runtime/excludes.XXXXXX")
-        # shellcheck disable=SC2064
-        trap "rm -f $(printf '%q' "$excl_file")" EXIT
-        render_excludes "$snap_dir" "$excl_file"
-
-        if ! is_configured; then
-          echo "Latest ZFS snapshot: $snap_dir"
-          echo "Not configured yet ($cfg_file missing). Rendered excludes ($excl_file):"
-          cat "$excl_file"
-          return 0
-        fi
-        (
-          cd "$snap_dir"
-          run_restic backup \
-            --dry-run \
-            --host "$host_name" \
-            --tag zfs-home \
-            --group-by host,tags \
-            --ignore-inode \
-            --one-file-system \
-            --exclude-caches \
-            --exclude-file "$excl_file" \
-            .
-        )
-      }
-
       newest_age_hours() {
-        local t
-        t=$(run_restic snapshots --host "$host_name" --tag zfs-home --latest 1 --json | jq -r 'max_by(.time) | .time // empty')
+        local tag=$1 t
+        t=$(run_restic snapshots --host "$host_name" --tag "$tag" --latest 1 --json | jq -r 'max_by(.time) | .time // empty') || return 1
         [ -n "$t" ] || { echo none; return; }
         echo $(( ($(date +%s) - $(date -d "$t" +%s)) / 3600 ))
       }
@@ -434,18 +433,21 @@ _: {
           say "not configured yet; skipping freshness check"
           exit 0
         fi
-        local age
-        if ! age=$(newest_age_hours); then
-          notify high "$host_name: ZFS backup repo unreadable" \
-            "restic snapshots failed on $host_name. Run: zfs-backup status"
-          exit 1
-        fi
-        if [ "$age" = none ] || [ "$age" -ge "$max_age_hours" ]; then
-          notify high "$host_name: ZFS backup is stale" \
-            "Newest ZFS home backup on $host_name is ''${age} hours old (limit $max_age_hours). Check: zfs-backup status / zfs-backup log"
-          exit 1
-        fi
-        say "newest backup is $age hours old"
+        local age tag
+        for tag in zfs-home zfs-sqlite; do
+          if [ "$tag" = zfs-sqlite ] && sqlite_pending; then continue; fi
+          if ! age=$(newest_age_hours "$tag"); then
+            notify high "$host_name: ZFS backup repo unreadable" \
+              "restic snapshots failed for $tag. Run: zfs-backup status"
+            exit 1
+          fi
+          if [ "$age" = none ] || [ "$age" -ge "$max_age_hours" ]; then
+            notify high "$host_name: ZFS backup is stale" \
+              "Newest $tag backup is ''${age} hours old (limit $max_age_hours). Check: zfs-backup status / zfs-backup log"
+            exit 1
+          fi
+          say "newest $tag backup is $age hours old"
+        done
       }
 
       cmd_alert_failed() {
@@ -455,14 +457,18 @@ _: {
 
       cmd_status() {
         echo "host: $host_name"
-        echo "latest ZFS snapshot: $(latest_snapshot_dir 2>/dev/null || echo 'none')"
+        echo "latest home snapshot: $(latest_snapshot_dir "$snap_root" 2>/dev/null || echo none)"
+        echo "latest SQLite snapshot: $(latest_snapshot_dir "$sql_root" 2>/dev/null || echo none)"
         if ! is_configured; then
           echo "configured: no ($cfg_file missing — run: zfs-backup init-sftp <user>@<host>[:port] [path])"
         else
           load_config
           echo "repository: $RESTIC_REPOSITORY"
-          run_restic snapshots --host "$host_name" --tag zfs-home --compact || true
-          echo "newest: $(newest_age_hours 2>/dev/null || echo '?') hours old"
+          local tag
+          for tag in zfs-home zfs-sqlite; do
+            run_restic snapshots --host "$host_name" --tag "$tag" --compact || true
+            echo "newest $tag: $(newest_age_hours "$tag" 2>/dev/null || echo '?') hours old"
+          done
         fi
         systemctl --user list-timers --no-pager --all zfs-backup.timer zfs-backup-check.timer 2>/dev/null || true
       }
@@ -477,8 +483,7 @@ _: {
           cmd_init_sftp "$@"
           ;;
         install-key) cmd_install_key ;;
-        run) cmd_run ;;
-        dry-run) cmd_dry_run ;;
+        run|dry-run) cmd_run "$1" ;;
         check) cmd_check ;;
         alert-failed) cmd_alert_failed ;;
         status) cmd_status ;;
@@ -521,11 +526,12 @@ _: {
     };
   };
 in {
+  imports = [(import ./zfs-sqlite.nix {inherit user;})];
   environment.systemPackages = [cli];
 
   systemd.user.services = {
     zfs-backup =
-      lib.recursiveUpdate (oneshot "Back up latest ZFS home snapshot to off-site restic repo" "run")
+      lib.recursiveUpdate (oneshot "Back up home and SQLite snapshots to off-site restic repo" "run")
       {
         onFailure = ["zfs-backup-failed.service"];
         serviceConfig.TimeoutStartSec = "12h";

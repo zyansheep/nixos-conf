@@ -54,3 +54,50 @@ nixos-deploy alert arrives as a dither-chat notice
 For desktop controls and customization, see the [Waybar guide](dotfiles/.config/waybar/README.md).
 For the launcher, Wi-Fi, VPNs, saved connections and Flatpak troubleshooting,
 see [the isomorph guide](cells/nixos/hosts/isomorph/README.md).
+
+## SQLite storage
+
+The ZFS backup profile creates a sibling of the home dataset, mounted at
+`/media/sqlite` with 16 KiB records. It inherits encryption and compression.
+Each configured user has a private directory there. Nothing moves on deploy.
+Leave general files in home. This is for frequently updated SQLite databases.
+
+### Move an application
+
+Use a dedicated directory whose application supports a symlink to the whole
+directory. Keep the database, WAL and journal paths together. Do not use this
+for a live service, T3 data, or a directory containing mounts, links or sockets.
+
+1. Check `findmnt /media/sqlite` and `zfs-backup status`. Wait for the first
+   matching home and SQLite snapshots and a successful backup. Make sure
+   there is room for a second copy.
+2. Stop the application and its automatic restarts. Check that all connections
+   have closed cleanly. Never discard leftover SQLite sidecars by hand.
+3. Run `sqlite-storage migrate "$HOME/.local/share/example-db"` as the user.
+   The command checks for open files as a precaution. It copies the directory,
+   checks database integrity and exchanges the original directory with a
+   symlink. The unchanged original remains beside the link with the suffix
+   `.pre-sqlite`. If the command fails, inspect both paths before restarting.
+4. Restart the application and verify its data. Keep the original until a
+   subsequent backup and test restore succeed. For immediate rollback before
+   new writes, stop the application, unlink only the symlink and rename the
+   original back. If the application made changes, preserve those first.
+
+### Backup and restore
+
+Sanoid snapshots both datasets under the same parent. The nightly backup
+keeps two Restic histories, tagged `zfs-home` and `zfs-sqlite`. Home exclusions
+apply only to home. A missing matching SQLite snapshot fails the run after
+backing up home, except for an empty new store awaiting its first snapshot.
+Use `zfs-backup dry-run` to check both and `zfs-backup status` for freshness.
+
+Restore the two tags separately into empty staging directories. For example,
+select snapshots from the same run with `zfs-backup restic snapshots` and run
+`zfs-backup restic restore SNAPSHOT_ID --target STAGING_DIRECTORY` for each.
+The SQLite backup contains paths relative to the user's private store. Put
+it back there before starting services, or replace the restored home symlinks
+with the actual directories on a system without ZFS. Do not follow restored
+absolute symlinks while inspecting a staged home.
+
+Run `python tests/sqlite-storage.py "$(command -v zfs-backup)"` to exercise
+migration and a restore using a temporary local repository.
