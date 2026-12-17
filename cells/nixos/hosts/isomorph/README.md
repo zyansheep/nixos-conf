@@ -19,6 +19,18 @@ generated NetworkManager profiles separately, including entries that appear in
 the sidebar's VPN list. The [Proton profile](../../profiles/services/protonvpn.nix)
 installs the app; there is no custom VPN controller or WireGuard config scraper.
 
+## Automatic time zone
+
+The [time zone service](network-timezone.nix) asks [IPinfo](https://ipinfo.io/developers)
+for the time zone of the public IP address when a connection comes up and once
+an hour. It sends no Wi-Fi identifiers. A lookup through a virtual interface
+such as a VPN leaves the clock alone. IP geolocation can be wrong when a
+network routes traffic through another region.
+
+An offline boot uses the last valid zone saved under `/var/lib/network-timezone`,
+or `America/New_York` if none is saved. To check the current zone, run
+`timedatectl`. To request a fresh lookup, run `sudo systemctl start network-timezone`.
+
 ## Network ownership
 
 | Component | Responsibility |
