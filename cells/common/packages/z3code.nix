@@ -13,10 +13,10 @@
   codex,
 }: let
   pname = "t3code"; # binary, desktop file, keyring entry and profile dir all keep the upstream name
-  version = "0.1.15-nightly.20261208.5887-z3.1";
+  version = "0.1.15-nightly.20261208.5887-z3.2";
   src = fetchurl {
     url = "https://github.com/zyansheep/t3code/releases/download/v${version}/Z3-Code-${version}-x86_64.AppImage";
-    hash = "sha256-1je1+kqEC3BrBukWyiOqtVOPyvUAxBWX1g8nYTqv9Dg=";
+    hash = "sha256-ia1Uuq9WOthAS4wTYEzaex6jo4bu+GlVM3VG/r/5OoQ=";
   };
   contents = appimageTools.extract {inherit pname version src;};
 in
