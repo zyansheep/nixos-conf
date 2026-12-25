@@ -18,6 +18,9 @@
 #   its own system user, signing only after fprintd matches the user's finger. Pair it once:
 #   `sudo desk-signer-pair '<dither-approver://pair?...>'` (the link from Approvers -> Pair a phone), then
 #   `sudo systemctl start desk-signer`, then add its approval key to dither-approvals.keys.
+#   Also installs `bw` (bitwarden-cli), the immutable `bitwarden-login` bundle (dither-accounts docs/bitwarden.md),
+#   and `bitwarden-login-session` (a local interactive unlock prompt for `bitwarden-login --serve` that never stores
+#   any master password or reusable session).
 {
   inputs,
   common,
@@ -52,6 +55,47 @@
     for a in "$@"; do [ "$a" = --name ] && name=(); done
     exec ${pkgs.util-linux}/bin/runuser -u desk-signer -- env DESK_SIGNER_STATE=${signerState} HOME=${signerState} \
       ${deskSigner}/bin/desk-signer pair "$@" "''${name[@]}"
+  '';
+
+  # Owner-run Bitwarden fill helper (dither-accounts docs/bitwarden.md): bundled with `bun build --target=bun`
+  # into /nix/store so apps/agents cannot tamper with it, and wrapped with `bw` on PATH.
+  bitwardenLogin = pkgs.runCommand "bitwarden-login" {nativeBuildInputs = [pkgs.makeWrapper pkgs.bun];} ''
+    work=$(mktemp -d)
+    mkdir -p "$work/scripts" "$work/packages" "$work/node_modules/@dither-accounts" "$out/lib/bitwarden-login" "$out/bin"
+    cp ${inputs.dither-accounts}/scripts/bitwarden-login.ts "$work/scripts/bitwarden-login.ts"
+    cp -r ${inputs.dither-accounts}/packages/approval "$work/packages/approval"
+    ln -s "$work/packages/approval" "$work/node_modules/@dither-accounts/approval"
+    HOME="$work" bun build "$work/scripts/bitwarden-login.ts" --target=bun \
+      --outfile "$out/lib/bitwarden-login/bitwarden-login.mjs"
+    makeWrapper ${pkgs.bun}/bin/bun "$out/bin/bitwarden-login" \
+      --add-flags "$out/lib/bitwarden-login/bitwarden-login.mjs" \
+      --prefix PATH : ${lib.makeBinPath [pkgs.bitwarden-cli]}
+  '';
+
+  # Interactive local unlock prompt for `bitwarden-login --serve`: runs only after `bitwarden-login` verifies
+  # a signed approval, prompts locally (zenity password dialog on Wayland/X11, or /dev/tty fallback), and pipes
+  # the master password directly into `bw unlock --raw --nointeraction --passwordfile /dev/stdin`.
+  # Never writes or stores any password or reusable session.
+  bitwardenLoginSession = pkgs.writeShellScriptBin "bitwarden-login-session" ''
+    set -euo pipefail
+    set +x
+    unset BW_SESSION
+    pw=""
+    trap 'pw=""; unset pw' EXIT
+    if [ -n "''${WAYLAND_DISPLAY:-}''${DISPLAY:-}" ]; then
+      pw="$(${pkgs.zenity}/bin/zenity --password --title="Bitwarden unlock" </dev/null 2>/dev/null)" || exit 1
+    elif [ -r /dev/tty ] && [ -w /dev/tty ]; then
+      IFS= read -r -s -p "Bitwarden master password: " pw </dev/tty || exit 1
+      printf '\n' >/dev/tty
+    else
+      exit 1
+    fi
+    [ -n "$pw" ] || exit 1
+    rc=0
+    printf '%s\n' "$pw" | ${pkgs.bitwarden-cli}/bin/bw unlock --raw --nointeraction --passwordfile /dev/stdin || rc=$?
+    pw=""
+    unset pw
+    exit "$rc"
   '';
 
   reviewConfig = pkgs.writeText "dither-review.json" (builtins.toJSON {
@@ -172,7 +216,12 @@ in {
       };
       users.groups.desk-signer = {};
       systemd.tmpfiles.rules = ["d ${signerState} 0700 desk-signer desk-signer -"];
-      environment.systemPackages = [deskSignerPair];
+      environment.systemPackages = [
+        deskSignerPair
+        pkgs.bitwarden-cli
+        bitwardenLogin
+        bitwardenLoginSession
+      ];
 
       # fprintd asks polkit before it verifies another user's finger; only the signer may, and only these two actions.
       security.polkit.extraConfig = ''
