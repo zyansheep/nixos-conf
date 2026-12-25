@@ -10,7 +10,7 @@
   vulkan-loader,
   codex,
 }: let
-  version = "0.1.15-nightly.20261208.5887-z3.2";
+  version = "0.1.18-nightly.20261225.6787-z3.2";
   platform = "linux-x64";
 in
   stdenvNoCC.mkDerivation {
@@ -19,9 +19,8 @@ in
 
     src = fetchurl {
       url = "https://github.com/zyansheep/t3code/releases/download/v${version}/t3-${version}-${platform}.tar.gz";
-      hash = "sha256-7NMnCa2WuZmPamScAaH4hZipyS5yb/Sp23EPKULQirA=";
+      hash = "sha256-VjUqjqI3CvY0GZK/lwsCkSB4axL0rEZ1fjegOR5DSn0=";
     };
-    sourceRoot = "t3-${version}-${platform}";
 
     nativeBuildInputs = [makeWrapper autoPatchelfHook];
     # 0.1.7 also ships musl prebuilds of native modules (ffi-rs); node loads the glibc ones, so musl stays unlinked.
