@@ -233,11 +233,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795204770,
-        "narHash": "sha256-aO5JCjBhFrirrsx6qu9WIPjJ63EtFv3IF/kPO1XeLmc=",
+        "lastModified": 1798230862,
+        "narHash": "sha256-ryHf82PLa2sn4bCZfI56D50AjYO3xsVPRdCEywZOpk4=",
         "owner": "zyansheep",
         "repo": "japanese-weave",
-        "rev": "7d6a936df5a56a44c1df45d2bddbd80143f16eb6",
+        "rev": "0c23d29e17d474a9efa0818a98a67b0f782a7bad",
         "type": "github"
       },
       "original": {
