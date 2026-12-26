@@ -58,11 +58,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1792558956,
-        "narHash": "sha256-OqcOLS/bB8fFNtsW4YnPjUbg2Qtu1xhgTtlCyt5tBUg=",
+        "lastModified": 1798300870,
+        "narHash": "sha256-3YovYuLcyQ9l18XUWwAQwWN2u+9byc2ujKdDBUcadVw=",
         "owner": "zyansheep",
         "repo": "drainhound",
-        "rev": "28ed0bb2659b6f73acc83896d6925688eda7b632",
+        "rev": "ec87533ed6bdd3f1dfe58f67c9ccb12a962d7d1e",
         "type": "github"
       },
       "original": {
